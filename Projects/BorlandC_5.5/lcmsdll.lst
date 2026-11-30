@@ -1,6 +1,7 @@
 -5 -C -DCMS_DLL -DCMS_DLL_BUILD
 -I..\..\include -K -O2 -a8 -d -ff -w -wucp -wsig -wdef -wnod -wamb				
 -OS	-RT- -R- -tWM -tWD  -w- -x- -c 			
+..\..\src\cmsadapt.c
 ..\..\src\cmscam02.c
 ..\..\src\cmscgats.c
 ..\..\src\cmscnvrt.c

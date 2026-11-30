@@ -987,6 +987,15 @@ CMSCHECKPOINT cmsPipeline* CMSEXPORT _cmsReadDevicelinkLUT(cmsHPROFILE hProfile,
 cmsBool           _cmsReadMediaWhitePoint(cmsCIEXYZ* Dest, cmsHPROFILE hProfile);
 cmsBool           _cmsReadCHAD(cmsMAT3* Dest, cmsHPROFILE hProfile);
 
+// Absolute colorimetric intent matrix for a given (possibly incomplete) observer
+// adaptation state. Shared by the transform linker and the adaptation preview API.
+cmsBool           ComputeAbsoluteIntent(cmsFloat64Number AdaptationState,
+                                        const cmsCIEXYZ* WhitePointIn,
+                                        const cmsMAT3* ChromaticAdaptationMatrixIn,
+                                        const cmsCIEXYZ* WhitePointOut,
+                                        const cmsMAT3* ChromaticAdaptationMatrixOut,
+                                        cmsMAT3* m);
+
 // Profile linker --------------------------------------------------------------------------------------------------
 
 // Link several profiles to obtain a single LUT modelling the whole color transform. Intents, Black point

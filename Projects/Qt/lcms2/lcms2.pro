@@ -17,6 +17,7 @@ HEADERS += \
     ../../../src/lcms2_internal.h
 
 SOURCES += \
+    ../../../src/cmsadapt.c \
     ../../../src/cmsalpha.c \
     ../../../src/cmscam02.c \
     ../../../src/cmscgats.c \

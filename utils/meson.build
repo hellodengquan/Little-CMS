@@ -8,3 +8,4 @@ if tiff_dep.found()
   subdir('tificc')
 endif
 subdir('transicc')
+subdir('samples')

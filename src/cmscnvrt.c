@@ -246,7 +246,6 @@ void Temp2CHAD(cmsMAT3* Chad, cmsFloat64Number Temp)
 
 // Join scalings to obtain relative input to absolute and then to relative output.
 // Result is stored in a 3x3 matrix
-static
 cmsBool  ComputeAbsoluteIntent(cmsFloat64Number AdaptationState,
                                const cmsCIEXYZ* WhitePointIn,
                                const cmsMAT3* ChromaticAdaptationMatrixIn,

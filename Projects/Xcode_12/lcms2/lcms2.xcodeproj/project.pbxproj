@@ -19,6 +19,7 @@
 		418B0A5724C5E1C900DF2C21 /* cmssm.c in Sources */ = {isa = PBXBuildFile; fileRef = 418B0A3D24C5E1C700DF2C21 /* cmssm.c */; };
 		418B0A5824C5E1C900DF2C21 /* cmsopt.c in Sources */ = {isa = PBXBuildFile; fileRef = 418B0A3E24C5E1C700DF2C21 /* cmsopt.c */; };
 		418B0A5924C5E1C900DF2C21 /* cmscgats.c in Sources */ = {isa = PBXBuildFile; fileRef = 418B0A3F24C5E1C700DF2C21 /* cmscgats.c */; };
+		418B0A7024C5E1C900DF2C01 /* cmsadapt.c in Sources */ = {isa = PBXBuildFile; fileRef = 418B0A7024C5E1C900DF2C00 /* cmsadapt.c */; };
 		418B0A5A24C5E1C900DF2C21 /* cmsalpha.c in Sources */ = {isa = PBXBuildFile; fileRef = 418B0A4024C5E1C800DF2C21 /* cmsalpha.c */; };
 		418B0A5B24C5E1C900DF2C21 /* cmstypes.c in Sources */ = {isa = PBXBuildFile; fileRef = 418B0A4124C5E1C800DF2C21 /* cmstypes.c */; };
 		418B0A5C24C5E1C900DF2C21 /* cmsio1.c in Sources */ = {isa = PBXBuildFile; fileRef = 418B0A4224C5E1C800DF2C21 /* cmsio1.c */; };
@@ -228,6 +229,7 @@
 		418B0A3D24C5E1C700DF2C21 /* cmssm.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = cmssm.c; path = ../../../src/cmssm.c; sourceTree = "<group>"; };
 		418B0A3E24C5E1C700DF2C21 /* cmsopt.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = cmsopt.c; path = ../../../src/cmsopt.c; sourceTree = "<group>"; };
 		418B0A3F24C5E1C700DF2C21 /* cmscgats.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = cmscgats.c; path = ../../../src/cmscgats.c; sourceTree = "<group>"; };
+		418B0A7024C5E1C900DF2C00 /* cmsadapt.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = cmsadapt.c; path = ../../../src/cmsadapt.c; sourceTree = "<group>"; };
 		418B0A4024C5E1C800DF2C21 /* cmsalpha.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = cmsalpha.c; path = ../../../src/cmsalpha.c; sourceTree = "<group>"; };
 		418B0A4124C5E1C800DF2C21 /* cmstypes.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = cmstypes.c; path = ../../../src/cmstypes.c; sourceTree = "<group>"; };
 		418B0A4224C5E1C800DF2C21 /* cmsio1.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; name = cmsio1.c; path = ../../../src/cmsio1.c; sourceTree = "<group>"; };
@@ -410,6 +412,7 @@
 			isa = PBXGroup;
 			children = (
 				418B0A7124C5E1F400DF2C21 /* lcms2_internal.h */,
+				418B0A7024C5E1C900DF2C00 /* cmsadapt.c */,
 				418B0A4024C5E1C800DF2C21 /* cmsalpha.c */,
 				418B0A5024C5E1C900DF2C21 /* cmscam02.c */,
 				418B0A3F24C5E1C700DF2C21 /* cmscgats.c */,
@@ -823,6 +826,7 @@
 				418B0A5724C5E1C900DF2C21 /* cmssm.c in Sources */,
 				418B0A5824C5E1C900DF2C21 /* cmsopt.c in Sources */,
 				418B0A5924C5E1C900DF2C21 /* cmscgats.c in Sources */,
+				418B0A7024C5E1C900DF2C01 /* cmsadapt.c in Sources */,
 				418B0A5A24C5E1C900DF2C21 /* cmsalpha.c in Sources */,
 				418B0A5B24C5E1C900DF2C21 /* cmstypes.c in Sources */,
 				418B0A5C24C5E1C900DF2C21 /* cmsio1.c in Sources */,

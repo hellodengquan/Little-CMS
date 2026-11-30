@@ -24,6 +24,7 @@ liblcms2_la_LDFLAGS = -no-undefined \
 liblcms2_la_LIBADD = $(LCMS_LIB_DEPLIBS)
 
 liblcms2_la_SOURCES = \
+  cmsadapt.c \
   cmscnvrt.c cmserr.c cmsgamma.c cmsgmt.c cmsintrp.c cmsio0.c cmsio1.c cmslut.c \
   cmsplugin.c cmssm.c cmsmd5.c cmsmtrx.c cmspack.c cmspcs.c cmswtpnt.c cmsxform.c \
   cmssamp.c cmsnamed.c cmscam02.c cmsvirt.c cmstypes.c cmscgats.c cmsps2.c cmsopt.c \

@@ -141,7 +141,8 @@ am__installdirs = "$(DESTDIR)$(libdir)"
 LTLIBRARIES = $(lib_LTLIBRARIES)
 am__DEPENDENCIES_1 =
 liblcms2_la_DEPENDENCIES = $(am__DEPENDENCIES_1)
-am_liblcms2_la_OBJECTS = cmscnvrt.lo cmserr.lo cmsgamma.lo cmsgmt.lo \
+am_liblcms2_la_OBJECTS = cmsadapt.lo cmscnvrt.lo cmserr.lo cmsgamma.lo \
+	cmsgmt.lo \
 	cmsintrp.lo cmsio0.lo cmsio1.lo cmslut.lo cmsplugin.lo \
 	cmssm.lo cmsmd5.lo cmsmtrx.lo cmspack.lo cmspcs.lo cmswtpnt.lo \
 	cmsxform.lo cmssamp.lo cmsnamed.lo cmscam02.lo cmsvirt.lo \
@@ -170,7 +171,8 @@ am__v_at_1 =
 DEFAULT_INCLUDES = -I.@am__isrc@
 depcomp = $(SHELL) $(top_srcdir)/depcomp
 am__maybe_remake_depfiles = depfiles
-am__depfiles_remade = ./$(DEPDIR)/cmsalpha.Plo \
+am__depfiles_remade = ./$(DEPDIR)/cmsadapt.Plo \
+	./$(DEPDIR)/cmsalpha.Plo \
 	./$(DEPDIR)/cmscam02.Plo ./$(DEPDIR)/cmscgats.Plo \
 	./$(DEPDIR)/cmscnvrt.Plo ./$(DEPDIR)/cmserr.Plo \
 	./$(DEPDIR)/cmsgamma.Plo ./$(DEPDIR)/cmsgmt.Plo \
@@ -391,6 +393,7 @@ liblcms2_la_LDFLAGS = -no-undefined \
 
 liblcms2_la_LIBADD = $(LCMS_LIB_DEPLIBS)
 liblcms2_la_SOURCES = \
+  cmsadapt.c \
   cmscnvrt.c cmserr.c cmsgamma.c cmsgmt.c cmsintrp.c cmsio0.c cmsio1.c cmslut.c \
   cmsplugin.c cmssm.c cmsmd5.c cmsmtrx.c cmspack.c cmspcs.c cmswtpnt.c cmsxform.c \
   cmssamp.c cmsnamed.c cmscam02.c cmsvirt.c cmstypes.c cmscgats.c cmsps2.c cmsopt.c \
@@ -472,6 +475,7 @@ mostlyclean-compile:
 distclean-compile:
 	-rm -f *.tab.c
 
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cmsadapt.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cmsalpha.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cmscam02.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cmscgats.Plo@am__quote@ # am--include-marker
@@ -663,6 +667,7 @@ clean-am: clean-generic clean-libLTLIBRARIES clean-libtool \
 	mostlyclean-am
 
 distclean: distclean-am
+	-rm -f ./$(DEPDIR)/cmsadapt.Plo
 	-rm -f ./$(DEPDIR)/cmsalpha.Plo
 	-rm -f ./$(DEPDIR)/cmscam02.Plo
 	-rm -f ./$(DEPDIR)/cmscgats.Plo
@@ -734,6 +739,7 @@ install-ps-am:
 installcheck-am:
 
 maintainer-clean: maintainer-clean-am
+	-rm -f ./$(DEPDIR)/cmsadapt.Plo
 	-rm -f ./$(DEPDIR)/cmsalpha.Plo
 	-rm -f ./$(DEPDIR)/cmscam02.Plo
 	-rm -f ./$(DEPDIR)/cmscgats.Plo

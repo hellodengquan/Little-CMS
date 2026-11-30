@@ -2,6 +2,7 @@ include(GNUInstallDirs)
 
 function(_lcms2_collect_sources out_var)
   set(_src
+    "${PROJECT_SOURCE_DIR}/src/cmsadapt.c"
     "${PROJECT_SOURCE_DIR}/src/cmsalpha.c"
     "${PROJECT_SOURCE_DIR}/src/cmscam02.c"
     "${PROJECT_SOURCE_DIR}/src/cmscgats.c"

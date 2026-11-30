@@ -65,6 +65,14 @@ function(lcms2_add_tools)
   )
   set_property(TARGET psicc PROPERTY OUTPUT_NAME "psicc")
 
+  # Continuous adaptation preview demo for the absolute colorimetric intent.
+  # Self-contained: only depends on the lcms2 library (no getopt/vprf helpers).
+  _lcms2_add_tool(adaptpreview
+    SOURCES
+      "${PROJECT_SOURCE_DIR}/utils/samples/adaptpreview.c"
+  )
+  set_property(TARGET adaptpreview PROPERTY OUTPUT_NAME "adaptpreview")
+
   # Optional jpgicc (requires JPEG).
   if(LCMS2_BUILD_JPGICC)
     if(LCMS2_WITH_JPEG)

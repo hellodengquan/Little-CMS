@@ -1,4 +1,5 @@
 lcms2_srcs = files(
+  'cmsadapt.c',
   'cmsalpha.c',
   'cmscam02.c',
   'cmscgats.c',

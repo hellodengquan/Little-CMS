@@ -1197,6 +1197,31 @@ CMSAPI cmsBool           CMSEXPORT cmsAdaptToIlluminant(cmsCIEXYZ* Result, const
                                                                            const cmsCIEXYZ* Illuminant,
                                                                            const cmsCIEXYZ* Value);
 
+// Continuous adaptation preview for the absolute colorimetric intent.
+// Given the source (proof) and destination (media) profiles, evaluate the XYZ
+// trajectory followed by the media white point and by a set of neutral grays
+// while the observer adaptation state d moves across the interval [0..1].
+// d = 1.0 means a fully adapted observer (ICC v4 behaviour), d = 0.0 means an
+// observer that is not adapted at all. Any value in between gives an incomplete
+// adaptation preview. The trajectories always include both endpoints as well as
+// the intermediate adaptation states, so the white point migration can be drawn
+// as a continuous curve. nPoints gives the number of samples per trajectory and
+// must be at least 2. WhitePointTrajectory and GrayTrajectory may be NULL when
+// the corresponding trajectory is not needed. GrayTrajectory holds nGrayLevels
+// independent trajectories, each one with nPoints entries.
+CMSAPI cmsBool           CMSEXPORT cmsEvalAbsoluteIntentPreview(cmsContext ContextID,
+                                                                 cmsHPROFILE hInput,
+                                                                 cmsHPROFILE hOutput,
+                                                                 cmsUInt32Number nPoints,
+                                                                 cmsCIEXYZ WhitePointTrajectory[],
+                                                                 cmsUInt32Number nGrayLevels,
+                                                                 const cmsFloat64Number GrayL[],
+                                                                 cmsCIEXYZ GrayTrajectory[]);
+
+// Number of adaptation steps used by cmsEvalAbsoluteIntentPreview() when the
+// caller asks for the default sampling of the [0..1] interval.
+#define cmsMAXADAPTATIONSTEPS   11
+
 // CIECAM02 ---------------------------------------------------------------------------------------------------
 
 // Viewing conditions. Please note those are CAM model viewing conditions, and not the ICC tag viewing

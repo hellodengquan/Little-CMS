@@ -6605,6 +6605,142 @@ int CheckRGBPrimaries(void)
 
 // -----------------------------------------------------------------------------------------------------------------
 
+// Continuous adaptation preview for the absolute colorimetric intent. The white
+// point and neutral gray trajectories must include both endpoints and the middle
+// of the adaptation range, must be continuous, and must match the results of an
+// actual transform at d = 0 and d = 1.
+
+static
+cmsBool XYZclose(const cmsCIEXYZ* a, const cmsCIEXYZ* b, cmsFloat64Number tol)
+{
+    return fabs(a -> X - b -> X) < tol &&
+           fabs(a -> Y - b -> Y) < tol &&
+           fabs(a -> Z - b -> Z) < tol;
+}
+
+static
+int CheckAbsoluteIntentPreview(void)
+{
+    cmsHPROFILE hsRGB, hLab, hXYZ;
+    cmsHTRANSFORM xform;
+    const cmsUInt32Number N = cmsMAXADAPTATIONSTEPS;   // 11 samples, d = 0..1 in 0.1 steps
+    cmsCIEXYZ WhiteTraj[cmsMAXADAPTATIONSTEPS];
+    cmsCIEXYZ GrayTraj[cmsMAXADAPTATIONSTEPS];
+    cmsFloat64Number GrayL[1] = { 50.0 };
+    cmsFloat64Number rgbWhite[3] = { 1.0, 1.0, 1.0 };
+    cmsCIEXYZ EngineWhite;
+    cmsUInt32Number i;
+    cmsHPROFILE Chain[2];
+    cmsUInt32Number Intents[2] = { INTENT_ABSOLUTE_COLORIMETRIC, INTENT_ABSOLUTE_COLORIMETRIC };
+    cmsBool BPC[2] = { FALSE, FALSE };
+    cmsFloat64Number AdaptationStates[2] = { 1.0, 1.0 };
+
+    hsRGB = cmsCreate_sRGBProfileTHR(DbgThread());
+    hLab  = cmsCreateLab4ProfileTHR(DbgThread(), NULL);
+    hXYZ  = cmsCreateXYZProfileTHR(DbgThread());
+    if (hsRGB == NULL || hLab == NULL || hXYZ == NULL) goto Error;
+
+    // Basic parameter validation (errors are expected here, so trap them)
+    cmsSetLogErrorHandlerTHR(DbgThread(), ErrorReportingFunction);
+
+    if (cmsEvalAbsoluteIntentPreview(DbgThread(), hsRGB, hLab, 1, WhiteTraj, 0, NULL, NULL)) {
+        Fail("nPoints < 2 should be rejected"); goto Error;
+    }
+    if (cmsEvalAbsoluteIntentPreview(DbgThread(), hsRGB, hLab, N, NULL, 1, GrayL, NULL)) {
+        Fail("gray levels without trajectory should be rejected"); goto Error;
+    }
+
+    cmsSetLogErrorHandlerTHR(DbgThread(), FatalErrorQuit);
+    TrappedError = FALSE;
+
+    if (!cmsEvalAbsoluteIntentPreview(DbgThread(), hsRGB, hLab, N, WhiteTraj,
+                                      1, GrayL, GrayTraj)) goto Error;
+
+    // Endpoints: d = 0 (no adaptation) and d = 1 (full adaptation). The state is
+    // passed explicitly to cmsCreateExtendedTransform so the check does not depend
+    // on any context-wide default.
+    Chain[0] = hsRGB;
+    Chain[1] = hXYZ;
+
+    AdaptationStates[1] = 0.0;
+    xform = cmsCreateExtendedTransform(DbgThread(), 2, Chain, BPC, Intents,
+                                       AdaptationStates, NULL, 0,
+                                       TYPE_RGB_DBL, TYPE_XYZ_DBL,
+                                       cmsFLAGS_NOCACHE | cmsFLAGS_NOOPTIMIZE);
+    if (xform == NULL) goto Error;
+    cmsDoTransform(xform, rgbWhite, &EngineWhite, 1);
+    cmsDeleteTransform(xform);
+
+    if (!XYZclose(&WhiteTraj[0], &EngineWhite, 1E-6)) {
+        Fail("White trajectory at d=0 does not match the engine"); goto Error;
+    }
+
+    AdaptationStates[1] = 1.0;
+    xform = cmsCreateExtendedTransform(DbgThread(), 2, Chain, BPC, Intents,
+                                       AdaptationStates, NULL, 0,
+                                       TYPE_RGB_DBL, TYPE_XYZ_DBL,
+                                       cmsFLAGS_NOCACHE | cmsFLAGS_NOOPTIMIZE);
+    if (xform == NULL) goto Error;
+    cmsDoTransform(xform, rgbWhite, &EngineWhite, 1);
+    cmsDeleteTransform(xform);
+
+    if (!XYZclose(&WhiteTraj[N - 1], &EngineWhite, 1E-6)) {
+        Fail("White trajectory at d=1 does not match the engine"); goto Error;
+    }
+
+    // The trajectories have to be continuous: consecutive XYZ samples stay close,
+    // while the white endpoints themselves differ (the curve really moves).
+    for (i = 1; i < N; i++) {
+        if (!XYZclose(&WhiteTraj[i - 1], &WhiteTraj[i], 0.1)) {
+            Fail("White point trajectory is not continuous"); goto Error;
+        }
+        if (!XYZclose(&GrayTraj[i - 1], &GrayTraj[i], 0.1)) {
+            Fail("Neutral gray trajectory is not continuous"); goto Error;
+        }
+    }
+
+    if (XYZclose(&WhiteTraj[0], &WhiteTraj[N - 1], 1E-6)) {
+        Fail("White point trajectory endpoints should differ for D65 -> D50 proofing");
+        goto Error;
+    }
+
+    // With N = 11 the middle of the range (d = 0.5) is reported as well as both ends
+    if (XYZclose(&WhiteTraj[0], &WhiteTraj[N / 2], 1E-12) ||
+        XYZclose(&WhiteTraj[N / 2], &WhiteTraj[N - 1], 1E-12)) {
+        Fail("Intermediate adaptation states are missing from the trajectory");
+        goto Error;
+    }
+
+    // At the adaptation endpoints the matrix is a pure diagonal scaling, so both
+    // the neutral gray and the media white preserve their PCS luminance. The
+    // intermediate, incomplete-adaptation states use a mixed CHAD matrix whose
+    // off-diagonal terms may move Y slightly, which is the expected preview curve.
+    if (fabs(GrayTraj[N - 1].Y - GrayTraj[0].Y) > 1E-10) {
+        Fail("Neutral gray luminance must be preserved at both adaptation endpoints");
+        goto Error;
+    }
+
+    if (fabs(WhiteTraj[0].Y - 1.0) > 1E-10 ||
+        fabs(WhiteTraj[N - 1].Y - 1.0) > 1E-10) {
+        Fail("Media white luminance must be preserved at both adaptation endpoints");
+        goto Error;
+    }
+
+    cmsCloseProfile(hsRGB);
+    cmsCloseProfile(hLab);
+    cmsCloseProfile(hXYZ);
+    return TRUE;
+
+Error:
+    cmsSetLogErrorHandlerTHR(DbgThread(), FatalErrorQuit);
+    if (hsRGB != NULL) cmsCloseProfile(hsRGB);
+    if (hLab  != NULL) cmsCloseProfile(hLab);
+    if (hXYZ  != NULL) cmsCloseProfile(hXYZ);
+    return FALSE;
+}
+
+// -----------------------------------------------------------------------------------------------------------------
+
 // This function will check CMYK -> CMYK transforms. It uses FOGRA29 and SWOP ICC profiles
 
 static
@@ -9940,6 +10076,7 @@ int main(int argc, char* argv[])
     Check("Matrix-shaper transform (8 bits)",  CheckMatrixShaperXFORM8);
 
     Check("Primaries of sRGB", CheckRGBPrimaries);
+    Check("Absolute intent adaptation preview", CheckAbsoluteIntentPreview);
 
     // Known values
     Check("Known values across matrix-shaper", Chack_sRGB_Float);
