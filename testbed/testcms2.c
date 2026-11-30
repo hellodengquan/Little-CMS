@@ -8261,6 +8261,376 @@ int CheckPlanar8opt(void)
     return 1;
 }
 
+// Planar raster formats carrying two extra channels. The same color space is used
+// but the extra-channel arrangement (which physical plane / word slot holds each
+// extra) is different between input and output, so a copy that ignores the layout
+// is detectable even when the value histogram of the whole image does not change.
+#define TYPE_RGB_2EXTRA_8_PLANAR       (COLORSPACE_SH(PT_RGB)|EXTRA_SH(2)|CHANNELS_SH(3)|BYTES_SH(1)|PLANAR_SH(1))
+#define TYPE_RGB_2EXTRA_16_DOSWAP      (COLORSPACE_SH(PT_RGB)|EXTRA_SH(2)|CHANNELS_SH(3)|BYTES_SH(2)|DOSWAP_SH(1))
+
+// ------------------------------------------------------------------
+// Planar 8 -> chunky 16, with line stride and per-plane stride padding.
+// Input planes are R,G,B,E0,E1 (E0 is alpha, E1 another extra channel).
+// Output pixels are DOSWAP 16-bit words E1,E0,B,G,R, so the two extras are
+// placed in different slots than in the source. Color goes through a real
+// (non-identity) sRGB -> AboveRGB transform; the extras are copied from the
+// very same pixel and widened to the target bit depth.
+// ------------------------------------------------------------------
+static
+cmsInt32Number CheckPlanarToChunkyExtraStride(void)
+{
+    const cmsUInt32Number PixelsPerLine   = 4;
+    const cmsUInt32Number LineCount       = 3;
+    const cmsUInt32Number TotalPixels     = PixelsPerLine * LineCount;
+    const cmsUInt32Number nPlanes         = 5;     // R, G, B, E0, E1
+    const cmsUInt32Number BytesPerPlaneIn = 7;    // > PixelsPerLine -> per-plane padding
+    const cmsUInt32Number BytesPerLineIn  = nPlanes * BytesPerPlaneIn + 3;
+    const cmsUInt32Number BytesPerPixelOut = 5 * 2;
+    const cmsUInt32Number BytesPerLineOut  = PixelsPerLine * BytesPerPixelOut + 4;
+
+    const cmsUInt8Number inPlanePad = 0xAA;
+    const cmsUInt8Number outFill    = 0xCD;
+
+    cmsUInt8Number  in[3 * 38];             // LineCount * BytesPerLineIn
+    cmsUInt8Number  outWhole[3 * 44];       // LineCount * BytesPerLineOut
+    cmsUInt8Number  outLines[3 * 44];
+    cmsUInt8Number  refIn[3 * 12];          // 3 color planes * TotalPixels
+    cmsUInt16Number refOut[3 * 12];
+
+    assert(sizeof(in) >= LineCount * BytesPerLineIn);
+    assert(sizeof(outWhole) >= LineCount * BytesPerLineOut);
+    assert(sizeof(refIn) >= 3 * TotalPixels);
+    assert(sizeof(refOut) >= 3 * TotalPixels * sizeof(cmsUInt16Number));
+
+    cmsHPROFILE sRGB     = cmsCreate_sRGBProfile();
+    cmsHPROFILE aboveRGB = Create_AboveRGB();
+    cmsHTRANSFORM xform = cmsCreateTransform(sRGB, TYPE_RGB_2EXTRA_8_PLANAR,
+                                             aboveRGB, TYPE_RGB_2EXTRA_16_DOSWAP,
+                                             INTENT_PERCEPTUAL, cmsFLAGS_COPY_ALPHA);
+    // Color-only reference transform, same profiles/intent, no extras
+    cmsHTRANSFORM refXform = cmsCreateTransform(sRGB, TYPE_RGB_8_PLANAR,
+                                                aboveRGB, TYPE_RGB_16,
+                                                INTENT_PERCEPTUAL, 0);
+    cmsInt32Number rc = 0;
+    cmsUInt32Number ln, plane, px, c, b;
+
+    if (xform == NULL || refXform == NULL) {
+        Fail("Unable to create planar->chunky extra-channel transforms");
+        goto Done;
+    }
+
+    // Fill the whole source with a known padding marker, then write the valid samples.
+    memset(in, inPlanePad, sizeof(in));
+    for (ln = 0; ln < LineCount; ln++)
+        for (plane = 0; plane < nPlanes; plane++)
+            for (px = 0; px < PixelsPerLine; px++)
+                in[ln * BytesPerLineIn + plane * BytesPerPlaneIn + px] =
+                    (cmsUInt8Number)(13 * plane + 5 * px + 11 * ln + 1);
+
+    // Compact, color-only planar reference (R,G,B planes, pixel index contiguous).
+    for (ln = 0; ln < LineCount; ln++)
+        for (c = 0; c < 3; c++)
+            for (px = 0; px < PixelsPerLine; px++)
+                refIn[c * TotalPixels + ln * PixelsPerLine + px] =
+                    in[ln * BytesPerLineIn + c * BytesPerPlaneIn + px];
+
+    cmsDoTransform(refXform, refIn, refOut, TotalPixels);
+
+    // Whole image at once, then one line at a time: both must hit the same pixels.
+    memset(outWhole, outFill, sizeof(outWhole));
+    memset(outLines, outFill, sizeof(outLines));
+
+    cmsDoTransformLineStride(xform, in, outWhole, PixelsPerLine, LineCount,
+                             BytesPerLineIn, BytesPerLineOut, BytesPerPlaneIn, 0);
+    for (ln = 0; ln < LineCount; ln++)
+        cmsDoTransformLineStride(xform, in + ln * BytesPerLineIn,
+                                 outLines + ln * BytesPerLineOut,
+                                 PixelsPerLine, 1,
+                                 BytesPerLineIn, BytesPerLineOut, BytesPerPlaneIn, 0);
+
+    if (memcmp(outWhole, outLines, sizeof(outWhole)) != 0) {
+        Fail("planar->chunky: whole-image and per-line results differ");
+        goto Done;
+    }
+
+    for (ln = 0; ln < LineCount; ln++) {
+        for (px = 0; px < PixelsPerLine; px++) {
+
+            cmsUInt32Number idx = ln * PixelsPerLine + px;
+            cmsUInt16Number* dst = (cmsUInt16Number*)(outWhole + ln * BytesPerLineOut + px * BytesPerPixelOut);
+
+            // DOSWAP word order is E1, E0, B, G, R.
+            cmsUInt16Number expR = refOut[idx * 3 + 0];
+            cmsUInt16Number expG = refOut[idx * 3 + 1];
+            cmsUInt16Number expB = refOut[idx * 3 + 2];
+            if (dst[4] != expR || dst[3] != expG || dst[2] != expB) {
+                Fail("planar->chunky color mismatch at pixel %u: got (B,G,R) %u,%u,%u expected %u,%u,%u",
+                     idx, dst[2], dst[3], dst[4], expB, expG, expR);
+                goto Done;
+            }
+
+            // Extras come from the same source pixel and are widened 8->16.
+            cmsUInt8Number srcE0 = in[ln * BytesPerLineIn + 3 * BytesPerPlaneIn + px];
+            cmsUInt8Number srcE1 = in[ln * BytesPerLineIn + 4 * BytesPerPlaneIn + px];
+            cmsUInt16Number expE0 = FROM_8_TO_16(srcE0);
+            cmsUInt16Number expE1 = FROM_8_TO_16(srcE1);
+            if (dst[1] != expE0 || dst[0] != expE1) {
+                Fail("planar->chunky extra mismatch at pixel %u: got (E1,E0) %u,%u expected %u,%u",
+                     idx, dst[0], dst[1], expE1, expE0);
+                goto Done;
+            }
+        }
+
+        // Row tail padding must keep the pre-existing fill value.
+        for (b = PixelsPerLine * BytesPerPixelOut; b < BytesPerLineOut; b++) {
+            if (outWhole[ln * BytesPerLineOut + b] != outFill) {
+                Fail("planar->chunky: row tail padding overwritten at line %u", ln);
+                goto Done;
+            }
+        }
+    }
+
+    rc = 1;
+
+Done:
+    if (refXform) cmsDeleteTransform(refXform);
+    if (xform)    cmsDeleteTransform(xform);
+    cmsCloseProfile(sRGB);
+    cmsCloseProfile(aboveRGB);
+    return rc;
+}
+
+// ------------------------------------------------------------------
+// Chunky 16 -> planar 8, the reverse direction. Input pixels are DOSWAP
+// 16-bit words E1,E0,B,G,R; output planes are R,G,B,E0,E1, again a different
+// extra arrangement. Color goes AboveRGB -> sRGB; the extras are copied from
+// the same pixel and rounded down to the 8-bit target depth.
+// ------------------------------------------------------------------
+static
+cmsInt32Number CheckChunkyToPlanarExtraStride(void)
+{
+    const cmsUInt32Number PixelsPerLine    = 4;
+    const cmsUInt32Number LineCount        = 3;
+    const cmsUInt32Number TotalPixels      = PixelsPerLine * LineCount;
+    const cmsUInt32Number nPlanes          = 5;     // R, G, B, E0, E1
+    const cmsUInt32Number BytesPerPixelIn  = 5 * 2;
+    const cmsUInt32Number BytesPerLineIn   = PixelsPerLine * BytesPerPixelIn + 4;
+    const cmsUInt32Number BytesPerPlaneOut = 6;    // > PixelsPerLine -> per-plane padding
+    const cmsUInt32Number BytesPerLineOut  = nPlanes * BytesPerPlaneOut + 2;
+
+    const cmsUInt8Number inFill  = 0xAA;
+    const cmsUInt8Number outFill = 0x77;
+
+    cmsUInt8Number  in[3 * 44];             // LineCount * BytesPerLineIn
+    cmsUInt8Number  outWhole[3 * 32];       // LineCount * BytesPerLineOut
+    cmsUInt8Number  outLines[3 * 32];
+    cmsUInt16Number refIn[3 * 12];
+    cmsUInt8Number  refOut[3 * 12];
+
+    assert(sizeof(in) >= LineCount * BytesPerLineIn);
+    assert(sizeof(outWhole) >= LineCount * BytesPerLineOut);
+    assert(sizeof(refIn) >= 3 * TotalPixels * sizeof(cmsUInt16Number));
+    assert(sizeof(refOut) >= 3 * TotalPixels);
+
+    cmsHPROFILE sRGB     = cmsCreate_sRGBProfile();
+    cmsHPROFILE aboveRGB = Create_AboveRGB();
+    cmsHTRANSFORM xform = cmsCreateTransform(aboveRGB, TYPE_RGB_2EXTRA_16_DOSWAP,
+                                             sRGB, TYPE_RGB_2EXTRA_8_PLANAR,
+                                             INTENT_PERCEPTUAL, cmsFLAGS_COPY_ALPHA);
+    // Color-only reference transform, same profiles/intent, no extras.
+    cmsHTRANSFORM refXform = cmsCreateTransform(aboveRGB, TYPE_RGB_16,
+                                                sRGB, TYPE_RGB_8_PLANAR,
+                                                INTENT_PERCEPTUAL, 0);
+    cmsInt32Number rc = 0;
+    cmsUInt32Number ln, px, plane, b;
+
+    if (xform == NULL || refXform == NULL) {
+        Fail("Unable to create chunky->planar extra-channel transforms");
+        goto Done;
+    }
+
+    // Fill padding first, then valid words in DOSWAP order E1, E0, B, G, R.
+    memset(in, inFill, sizeof(in));
+    for (ln = 0; ln < LineCount; ln++)
+        for (px = 0; px < PixelsPerLine; px++) {
+            cmsUInt32Number idx = ln * PixelsPerLine + px;
+            cmsUInt16Number* src = (cmsUInt16Number*)(in + ln * BytesPerLineIn + px * BytesPerPixelIn);
+            src[0] = (cmsUInt16Number)(1000  + idx * 7);   // E1
+            src[1] = (cmsUInt16Number)(20000 + idx * 13);  // E0
+            src[2] = (cmsUInt16Number)(30000 + idx * 3);   // B
+            src[3] = (cmsUInt16Number)(15000 + idx * 5);   // G
+            src[4] = (cmsUInt16Number)(5000  + idx * 11);  // R
+        }
+
+    // Compact, color-only chunky RGB reference.
+    for (ln = 0; ln < LineCount; ln++)
+        for (px = 0; px < PixelsPerLine; px++) {
+            cmsUInt32Number idx = ln * PixelsPerLine + px;
+            cmsUInt16Number* src = (cmsUInt16Number*)(in + ln * BytesPerLineIn + px * BytesPerPixelIn);
+            refIn[idx * 3 + 0] = src[4];  // R
+            refIn[idx * 3 + 1] = src[3];  // G
+            refIn[idx * 3 + 2] = src[2];  // B
+        }
+
+    cmsDoTransform(refXform, refIn, refOut, TotalPixels);
+
+    memset(outWhole, outFill, sizeof(outWhole));
+    memset(outLines, outFill, sizeof(outLines));
+
+    cmsDoTransformLineStride(xform, in, outWhole, PixelsPerLine, LineCount,
+                             BytesPerLineIn, BytesPerLineOut, 0, BytesPerPlaneOut);
+    for (ln = 0; ln < LineCount; ln++)
+        cmsDoTransformLineStride(xform, in + ln * BytesPerLineIn,
+                                 outLines + ln * BytesPerLineOut,
+                                 PixelsPerLine, 1,
+                                 BytesPerLineIn, BytesPerLineOut, 0, BytesPerPlaneOut);
+
+    if (memcmp(outWhole, outLines, sizeof(outWhole)) != 0) {
+        Fail("chunky->planar: whole-image and per-line results differ");
+        goto Done;
+    }
+
+    for (ln = 0; ln < LineCount; ln++) {
+        for (px = 0; px < PixelsPerLine; px++) {
+
+            cmsUInt32Number idx = ln * PixelsPerLine + px;
+            cmsUInt16Number* src = (cmsUInt16Number*)(in + ln * BytesPerLineIn + px * BytesPerPixelIn);
+
+            // Output planes are R, G, B, E0, E1.
+            cmsUInt8Number gotR = outWhole[ln * BytesPerLineOut + 0 * BytesPerPlaneOut + px];
+            cmsUInt8Number gotG = outWhole[ln * BytesPerLineOut + 1 * BytesPerPlaneOut + px];
+            cmsUInt8Number gotB = outWhole[ln * BytesPerLineOut + 2 * BytesPerPlaneOut + px];
+            if (gotR != refOut[0 * TotalPixels + idx] ||
+                gotG != refOut[1 * TotalPixels + idx] ||
+                gotB != refOut[2 * TotalPixels + idx]) {
+                Fail("chunky->planar color mismatch at pixel %u: got (R,G,B) %u,%u,%u expected %u,%u,%u",
+                     idx, gotR, gotG, gotB,
+                     refOut[0 * TotalPixels + idx], refOut[1 * TotalPixels + idx], refOut[2 * TotalPixels + idx]);
+                goto Done;
+            }
+
+            // Extras from the same source pixel, rounded 16 -> 8; E0 lands on plane 3, E1 on plane 4.
+            cmsUInt8Number gotE0 = outWhole[ln * BytesPerLineOut + 3 * BytesPerPlaneOut + px];
+            cmsUInt8Number gotE1 = outWhole[ln * BytesPerLineOut + 4 * BytesPerPlaneOut + px];
+            cmsUInt8Number expE0 = FROM_16_TO_8(src[1]);
+            cmsUInt8Number expE1 = FROM_16_TO_8(src[0]);
+            if (gotE0 != expE0 || gotE1 != expE1) {
+                Fail("chunky->planar extra mismatch at pixel %u: got (E0,E1) %u,%u expected %u,%u",
+                     idx, gotE0, gotE1, expE0, expE1);
+                goto Done;
+            }
+        }
+
+        // Per-plane padding and row tail padding must keep the pre-existing fill value.
+        for (plane = 0; plane < nPlanes; plane++)
+            for (b = PixelsPerLine; b < BytesPerPlaneOut; b++)
+                if (outWhole[ln * BytesPerLineOut + plane * BytesPerPlaneOut + b] != outFill) {
+                    Fail("chunky->planar: per-plane padding overwritten at line %u plane %u", ln, plane);
+                    goto Done;
+                }
+
+        for (b = nPlanes * BytesPerPlaneOut; b < BytesPerLineOut; b++)
+            if (outWhole[ln * BytesPerLineOut + b] != outFill) {
+                Fail("chunky->planar: row tail padding overwritten at line %u", ln);
+                goto Done;
+            }
+    }
+
+    rc = 1;
+
+Done:
+    if (refXform) cmsDeleteTransform(refXform);
+    if (xform)    cmsDeleteTransform(xform);
+    cmsCloseProfile(sRGB);
+    cmsCloseProfile(aboveRGB);
+    return rc;
+}
+
+// With cmsFLAGS_COPY_ALPHA off, the transform must not touch extra-channel
+// slots nor any padding: those bytes keep whatever the destination held before.
+// This uses the same padded planar 8 -> chunky 16 geometry as the copy test.
+static
+cmsInt32Number CheckPlanarExtraNoCopyPreserves(void)
+{
+    const cmsUInt32Number PixelsPerLine    = 4;
+    const cmsUInt32Number LineCount        = 3;
+    const cmsUInt32Number nPlanes          = 5;
+    const cmsUInt32Number BytesPerPlaneIn  = 7;
+    const cmsUInt32Number BytesPerLineIn   = nPlanes * BytesPerPlaneIn + 3;
+    const cmsUInt32Number BytesPerPixelOut = 5 * 2;
+    const cmsUInt32Number BytesPerLineOut  = PixelsPerLine * BytesPerPixelOut + 4;
+
+    const cmsUInt8Number inPlanePad = 0xAA;
+    const cmsUInt8Number outFill    = 0x5E;
+
+    cmsUInt8Number in[3 * 38];       // LineCount * BytesPerLineIn
+    cmsUInt8Number out[3 * 44];      // LineCount * BytesPerLineOut
+
+    assert(sizeof(in) >= LineCount * BytesPerLineIn);
+    assert(sizeof(out) >= LineCount * BytesPerLineOut);
+
+    cmsHPROFILE sRGB     = cmsCreate_sRGBProfile();
+    cmsHPROFILE aboveRGB = Create_AboveRGB();
+    cmsHTRANSFORM xform = cmsCreateTransform(sRGB, TYPE_RGB_2EXTRA_8_PLANAR,
+                                             aboveRGB, TYPE_RGB_2EXTRA_16_DOSWAP,
+                                             INTENT_PERCEPTUAL, 0);
+    cmsInt32Number rc = 0;
+    cmsUInt32Number ln, plane, px, b;
+
+    if (xform == NULL) {
+        Fail("Unable to create no-copy extra-channel transform");
+        goto Done;
+    }
+
+    memset(in, inPlanePad, sizeof(in));
+    for (ln = 0; ln < LineCount; ln++)
+        for (plane = 0; plane < nPlanes; plane++)
+            for (px = 0; px < PixelsPerLine; px++)
+                in[ln * BytesPerLineIn + plane * BytesPerPlaneIn + px] =
+                    (cmsUInt8Number)(13 * plane + 5 * px + 11 * ln + 1);
+
+    // Pre-fill the entire destination; valid color words are the only bytes allowed to change.
+    memset(out, outFill, sizeof(out));
+
+    cmsDoTransformLineStride(xform, in, out, PixelsPerLine, LineCount,
+                             BytesPerLineIn, BytesPerLineOut, BytesPerPlaneIn, 0);
+
+    for (ln = 0; ln < LineCount; ln++) {
+        for (px = 0; px < PixelsPerLine; px++) {
+
+            cmsUInt16Number* dst = (cmsUInt16Number*)(out + ln * BytesPerLineOut + px * BytesPerPixelOut);
+
+            // DOSWAP layout E1, E0, B, G, R: words 0 and 1 are the reserved extra slots.
+            if (dst[0] != (cmsUInt16Number)0x5E5E || dst[1] != (cmsUInt16Number)0x5E5E) {
+                Fail("no-copy: reserved extra slot overwritten at pixel %u", ln * PixelsPerLine + px);
+                goto Done;
+            }
+
+            // Color words must actually have been produced (not left at the fill marker).
+            if (dst[2] == (cmsUInt16Number)0x5E5E ||
+                dst[3] == (cmsUInt16Number)0x5E5E ||
+                dst[4] == (cmsUInt16Number)0x5E5E) {
+                Fail("no-copy: color channel not written at pixel %u", ln * PixelsPerLine + px);
+                goto Done;
+            }
+        }
+
+        for (b = PixelsPerLine * BytesPerPixelOut; b < BytesPerLineOut; b++)
+            if (out[ln * BytesPerLineOut + b] != outFill) {
+                Fail("no-copy: row tail padding overwritten at line %u", ln);
+                goto Done;
+            }
+    }
+
+    rc = 1;
+
+Done:
+    if (xform) cmsDeleteTransform(xform);
+    cmsCloseProfile(sRGB);
+    cmsCloseProfile(aboveRGB);
+    return rc;
+}
+
 /**
 * Bug reported from float32 to uint16 planar
 */
@@ -9992,6 +10362,9 @@ int main(int argc, char* argv[])
     Check("Planar Lab double from int16", CheckPlanarLabDoubleFrom16);
     Check("Swap endian feature", CheckSE);
     Check("Transform line stride RGB", CheckTransformLineStride);
+    Check("Planar->chunky extra channels with stride", CheckPlanarToChunkyExtraStride);
+    Check("Chunky->planar extra channels with stride", CheckChunkyToPlanarExtraStride);
+    Check("Extra channels preserved when copy disabled", CheckPlanarExtraNoCopyPreserves);
     Check("Forged MPE profile", CheckForgedMPE);
     Check("Proofing intersection", CheckProofingIntersection);
     Check("Empty MLUC", CheckEmptyMLUC);
