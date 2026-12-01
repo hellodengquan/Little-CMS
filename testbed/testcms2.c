@@ -2764,6 +2764,549 @@ cmsInt32Number CheckReverseDegenerated(void)
 }
 
 
+// --------------------------------------------------------------------------------------------------------
+// Reverse (inverse) of tone curves with flat regions
+//
+// A tone curve holding a flat region (a run of samples sharing the same output value) does not
+// have a unique inverse at that value.  The inversion code (cmsReverseToneCurveEx) has to pick one
+// representative position on the flat run, and the choice is direction dependent: an overall
+// ascending curve must fall on the upper (right) end of the flat run, while an overall descending
+// curve must fall on the lower (left) end.  Once the requested value moves past the flat run the
+// inverse must land in the correct monotone interval again.
+//
+// Checking only the forward round-trip of the returned inverse (forward(inverse(y)) ~= y) is blind
+// to this: any position inside a flat run reproduces the flat value exactly, so the wrong end of
+// the run passes a naive round-trip test.  These checks instead compare the inverse against an
+// independent reference built from the forward curve, with a bound derived from the forward curve
+// itself: 16 bit x quantization, plus the y quantization and the inverse table step mapped through
+// the local forward slope.  Because the bound is expressed in terms of the local slope rather than
+// the inverse table density, changing the sampling density of the inverse table cannot mask a
+// branch chosen on the wrong side of the flat run.
+
+#define REV_PLATEAU   0x5555u                    // 21845 == 65535/3, exact in all tested densities
+#define REV_PLATEAU_N (21845.0 / 65535.0)
+#define REV_NODES     17
+
+// An overall ascending, sampled curve whose node indices 4..8 are flat at REV_PLATEAU.
+static
+cmsToneCurve* BuildFlatAscending(cmsContext ContextID)
+{
+    cmsUInt16Number Table[REV_NODES];
+    cmsInt32Number i;
+
+    for (i = 0; i < REV_NODES; i++)
+        Table[i] = (cmsUInt16Number) ((cmsFloat64Number) 0xFFFF * i / (REV_NODES - 1));
+
+    Table[0] = 0x0000;
+    Table[3] = 0x2000;
+    Table[9] = 0x6000;
+    Table[16] = 0xFFFF;
+
+    for (i = 1; i <= 2; i++)
+        Table[i] = (cmsUInt16Number) (Table[0] + (Table[3] - Table[0]) * (cmsFloat64Number) i / 3.0);
+
+    for (i = 4; i <= 8; i++)
+        Table[i] = REV_PLATEAU;
+
+    for (i = 10; i <= 15; i++)
+        Table[i] = (cmsUInt16Number) (Table[9] + (cmsFloat64Number)(Table[16] - Table[9]) * (i - 9) / 7.0);
+
+    return cmsBuildTabulatedToneCurve16(ContextID, REV_NODES, Table);
+}
+
+// The overall descending mirror of the ascending curve above.  The flat run sits at 0xFFFF - REV_PLATEAU.
+static
+cmsToneCurve* BuildFlatDescending(cmsContext ContextID)
+{
+    cmsUInt16Number Table[REV_NODES];
+    cmsToneCurve* Ascending;
+    cmsInt32Number i;
+
+    Ascending = BuildFlatAscending(ContextID);
+    if (Ascending == NULL) return NULL;
+
+    for (i = 0; i < REV_NODES; i++)
+        Table[i] = (cmsUInt16Number) (0xFFFF - Ascending->Table16[i]);
+
+    cmsFreeToneCurve(Ascending);
+
+    return cmsBuildTabulatedToneCurve16(ContextID, REV_NODES, Table);
+}
+
+// A curve whose flat run straddles a parametric / sampled segment junction.  Segment 0 is
+// parametric and rises to REV_PLATEAU at x == 0.25; segment 1 is parametric and holds
+// REV_PLATEAU constant over (0.25, 0.30]; segment 2 is sampled (Type 0) and starts flat at
+// REV_PLATEAU before rising.  The parametric/sampled junction (x == 0.30) thus lies strictly
+// inside the flat run, so a mis-attribution of that junction to the wrong sample shows up as a
+// wrong representative, which the forward-slope bound distinguishes from plain interpolation error.
+#define REV_JUNCTION_X0 0.25
+#define REV_JUNCTION_X1 0.30
+#define REV_JUNCTION_N  64
+#define REV_JUNCTION_FLAT 32
+
+static
+cmsToneCurve* BuildFlatJunction(cmsContext ContextID)
+{
+    cmsCurveSegment Segments[3];
+    cmsFloat32Number Samples[REV_JUNCTION_N];
+    cmsInt32Number i;
+
+    memset(Segments, 0, sizeof(Segments));
+
+    // Segment 0: parametric rise reaching the plateau value at x == REV_JUNCTION_X0
+    Segments[0].x0 = -1e22f;
+    Segments[0].x1 = (cmsFloat32Number) REV_JUNCTION_X0;
+    Segments[0].Type = 6;
+    Segments[0].Params[0] = 1.0;                              // gamma
+    Segments[0].Params[1] = REV_PLATEAU_N / REV_JUNCTION_X0;  // a
+    Segments[0].Params[2] = 0.0;                              // b
+    Segments[0].Params[3] = 0.0;                              // c
+
+    // Segment 1: parametric constant at the plateau value, up to the parametric/sampled junction
+    Segments[1].x0 = (cmsFloat32Number) REV_JUNCTION_X0;
+    Segments[1].x1 = (cmsFloat32Number) REV_JUNCTION_X1;
+    Segments[1].Type = 6;
+    Segments[1].Params[0] = 1.0;                              // gamma
+    Segments[1].Params[1] = 0.0;                              // a (zero slope)
+    Segments[1].Params[2] = 0.0;                              // b
+    Segments[1].Params[3] = REV_PLATEAU_N;                    // c
+
+    // Segment 2: sampled flat tail, then rise
+    Segments[2].x0 = (cmsFloat32Number) REV_JUNCTION_X1;
+    Segments[2].x1 = 1.0f;
+    Segments[2].Type = 0;
+    Segments[2].nGridPoints = REV_JUNCTION_N;
+
+    for (i = 0; i < REV_JUNCTION_N; i++) {
+        if (i < REV_JUNCTION_FLAT)
+            Samples[i] = (cmsFloat32Number) REV_PLATEAU_N;
+        else
+            Samples[i] = (cmsFloat32Number) (REV_PLATEAU_N + (1.0 - REV_PLATEAU_N) * (i - REV_JUNCTION_FLAT + 1) / (cmsFloat64Number)(REV_JUNCTION_N - REV_JUNCTION_FLAT));
+    }
+
+    Samples[0] = (cmsFloat32Number) REV_PLATEAU_N;
+    Samples[REV_JUNCTION_N - 1] = 1.0f;
+    Segments[2].SampledPoints = Samples;
+
+    return cmsBuildSegmentedToneCurve(ContextID, 3, Segments);
+}
+
+// Local |dy/dx| of the forward estimated table around x, in 16 bit units.  The adjacent intervals
+// are inspected so that an x landing exactly on a node next to the flat run still reports the slope
+// of the enclosing monotone interval instead of the zero slope of the flat run itself.
+static
+cmsFloat64Number ForwardSlope(const cmsToneCurve* Curve, cmsFloat64Number x)
+{
+    cmsFloat64Number dx = 65535.0 / (Curve->nEntries - 1);
+    cmsInt32Number k = (cmsInt32Number) floor(x / dx);
+    cmsFloat64Number Best = 0;
+    cmsInt32Number kk;
+
+    if (k < 0) k = 0;
+    if (k > (cmsInt32Number) Curve->nEntries - 2) k = (cmsInt32Number) Curve->nEntries - 2;
+
+    for (kk = k - 1; kk <= k + 1; kk++) {
+
+        cmsFloat64Number s;
+
+        if (kk < 0 || kk > (cmsInt32Number) Curve->nEntries - 2) continue;
+
+        s = fabs(((cmsFloat64Number) Curve->Table16[kk + 1] - (cmsFloat64Number) Curve->Table16[kk]) / dx);
+        if (s > Best) Best = s;
+    }
+
+    return Best;
+}
+
+// Independent inverse of the forward estimated table for a value strictly outside any flat run.
+// Returns TRUE and fills *x when the value is crossed by a single strictly monotone interval.
+static
+cmsBool ForwardInverse(const cmsToneCurve* Curve, cmsUInt16Number y, cmsFloat64Number* x)
+{
+    cmsInt32Number i, n = (cmsInt32Number) Curve->nEntries;
+    cmsFloat64Number dx = 65535.0 / (n - 1);
+
+    for (i = 0; i < n - 1; i++) {
+
+        cmsFloat64Number y0 = Curve->Table16[i];
+        cmsFloat64Number y1 = Curve->Table16[i + 1];
+
+        if (y0 == y1) continue;     // flat run: value ambiguous for the inverse
+
+        if ((y >= y0 && y <= y1) || (y >= y1 && y <= y0)) {
+            *x = i * dx + ((cmsFloat64Number) y - y0) / (y1 - y0) * dx;
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+// Error budget for the x produced by an inverse table of InvEntries y samples.
+// The reference x comes from the forward curve; the x step of the inverse table is never itself
+// used, only the y step mapped through the forward slope.  Thus refining the inverse table can
+// only shrink the bound, it can never hide a representative or branch chosen on the wrong side.
+static
+cmsFloat64Number InverseXBound(const cmsToneCurve* Curve, cmsFloat64Number refX, cmsUInt32Number InvEntries)
+{
+    cmsFloat64Number StepY = 65535.0 / (InvEntries - 1);
+    cmsFloat64Number Slope = ForwardSlope(Curve, refX);
+    cmsFloat64Number QuantX = 1.0;      // 16 bit quantization of the inverse table entry
+    cmsFloat64Number QuantY = 1.0;      // 16 bit quantization of the requested value
+
+    if (Slope < 1e-9) Slope = 1e-9;
+
+    return QuantX + (QuantY + 0.5 * StepY) / Slope;
+}
+
+static
+cmsBool FindFlatRun(const cmsToneCurve* Curve, cmsUInt16Number Value, cmsUInt32Number* Lo, cmsUInt32Number* Hi)
+{
+    cmsUInt32Number i;
+    cmsBool Found = FALSE;
+
+    *Lo = *Hi = 0;
+
+    for (i = 0; i < Curve->nEntries; i++) {
+
+        if (Curve->Table16[i] == Value) {
+
+            if (!Found) {
+                *Lo = i;
+                Found = TRUE;
+            }
+            *Hi = i;
+        }
+    }
+
+    return Found;
+}
+
+// Densities for the inverse table.  Every value is such that REV_PLATEAU lands exactly on a reverse
+// table sample (both rounded grids and step aligned grids), and the spread runs from very coarse to
+// full precision.
+static const cmsUInt32Number RevDensities[] = { 16, 52, 256, 769, 3856, 4099 };
+
+#define NUM_REV_DENSITIES (sizeof(RevDensities)/sizeof(RevDensities[0]))
+
+
+// Representative position for a flat run.  Ascending curves must land on the right (Hi) end,
+// descending curves on the left (Lo) end.  The check is made for every density and must both
+// accept the correct end within the bound and reject the opposite end.
+static
+cmsInt32Number CheckFlatRepresentative(const char* Name, const cmsToneCurve* Forward,
+                                       cmsUInt16Number Value, cmsBool Ascending)
+{
+    cmsUInt32Number Lo, Hi;
+    cmsUInt32Number i;
+    cmsFloat64Number dx = 65535.0 / (Forward->nEntries - 1);
+    cmsFloat64Number Correct, Wrong;
+
+    if (!FindFlatRun(Forward, Value, &Lo, &Hi)) {
+        Fail("%s: flat run of 0x%04x not found on forward curve", Name, Value);
+        return 0;
+    }
+
+    Correct = Ascending ? Hi * dx : Lo * dx;
+    Wrong   = Ascending ? Lo * dx : Hi * dx;
+
+    for (i = 0; i < NUM_REV_DENSITIES; i++) {
+
+        cmsUInt32Number M = RevDensities[i];
+        cmsToneCurve* Reverse = cmsReverseToneCurveEx(M, Forward);
+        cmsFloat64Number StepY, Pos, Result, Bound;
+        cmsInt32Number Sample;
+
+        if (Reverse == NULL) {
+            Fail("%s: reverse of %u samples returned NULL", Name, M);
+            return 0;
+        }
+
+        StepY = 65535.0 / (Reverse->nEntries - 1);
+        Pos = Value / StepY;
+        Sample = (cmsInt32Number) floor(Pos + 0.5);
+
+        if (fabs(Pos - Sample) > 1e-9 || Sample < 0 || Sample >= (cmsInt32Number) Reverse->nEntries) {
+            Fail("%s: value 0x%04x not on reverse grid for %u samples", Name, Value, M);
+            cmsFreeToneCurve(Reverse);
+            return 0;
+        }
+
+        Result = (cmsFloat64Number) Reverse->Table16[Sample];
+        Bound  = InverseXBound(Forward, Correct, M);
+
+        // Correct end, within the forward/slope/resolution bound.
+        if (fabs(Result - Correct) > Bound) {
+            Fail("%s (%u samples): representative x=%.1f, expected right/left end %.1f (bound %.1f)",
+                 Name, M, Result, Correct, Bound);
+            cmsFreeToneCurve(Reverse);
+            return 0;
+        }
+
+        // The opposite end must be clearly rejected: the two ends are separated by the run width.
+        if (fabs(Result - Wrong) <= Bound) {
+            Fail("%s (%u samples): representative x=%.1f collapsed onto wrong end %.1f (bound %.1f)",
+                 Name, M, Result, Wrong, Bound);
+            cmsFreeToneCurve(Reverse);
+            return 0;
+        }
+
+        cmsFreeToneCurve(Reverse);
+    }
+
+    return 1;
+}
+
+
+// Crossing the flat run.  For values a few inverse steps either side of the plateau the inverse
+// must (a) land back inside the correct monotone interval and (b) sit within the forward/slope/
+// resolution bound of the independent forward inverse.  A wrong branch shows up as a jump to the
+// far side of the run, far larger than that bound.
+static
+cmsInt32Number CheckFlatCrossing(const char* Name, const cmsToneCurve* Forward,
+                                 cmsUInt16Number Value, cmsBool Ascending)
+{
+    cmsUInt32Number Lo, Hi;
+    cmsUInt32Number i;
+    cmsFloat64Number dx = 65535.0 / (Forward->nEntries - 1);
+    cmsFloat64Number LowEdge, HighEdge;
+
+    if (!FindFlatRun(Forward, Value, &Lo, &Hi)) {
+        Fail("%s: flat run of 0x%04x not found on forward curve", Name, Value);
+        return 0;
+    }
+
+    LowEdge  = Lo * dx;
+    HighEdge = Hi * dx;
+
+    for (i = 0; i < NUM_REV_DENSITIES; i++) {
+
+        cmsUInt32Number M = RevDensities[i];
+        cmsToneCurve* Reverse = cmsReverseToneCurveEx(M, Forward);
+        cmsFloat64Number StepY;
+        cmsInt32Number Base, Dir, k;
+
+        if (Reverse == NULL) {
+            Fail("%s: reverse of %u samples returned NULL", Name, M);
+            return 0;
+        }
+
+        StepY = 65535.0 / (Reverse->nEntries - 1);
+        Base  = (cmsInt32Number) floor(Value / StepY + 0.5);
+
+        for (Dir = -1; Dir <= 1; Dir += 2) {
+
+            for (k = 1; k <= 3; k++) {
+
+                cmsInt32Number Index = Base + Dir * k;
+                cmsFloat64Number y, Result, Reference, Bound;
+                cmsUInt16Number  ValueQ;
+                cmsBool BelowPlateau;
+
+                if (Index < 0 || Index >= (cmsInt32Number) Reverse->nEntries) continue;
+
+                y = (cmsFloat64Number) Index * StepY;
+                if (y < 0 || y > 65535) continue;
+
+                ValueQ = (cmsUInt16Number) floor(y + 0.5);
+                if (!ForwardInverse(Forward, ValueQ, &Reference)) continue;  // hit another flat run
+
+                Result = (cmsFloat64Number) Reverse->Table16[Index];
+                Bound  = InverseXBound(Forward, Reference, M);
+                BelowPlateau = (Dir < 0);
+
+                // (a) Correct monotone interval.  Ascending: below the plateau the inverse is on
+                // the low side, above it on the high side.  Descending: mirrored.
+                if (Ascending) {
+                    if (BelowPlateau && Result > LowEdge + 1.0) {
+                        Fail("%s (%u samples): y=0x%04x below plateau gave x=%.1f past low edge %.1f",
+                             Name, M, ValueQ, Result, LowEdge);
+                        cmsFreeToneCurve(Reverse);
+                        return 0;
+                    }
+                    if (!BelowPlateau && Result < HighEdge - 1.0) {
+                        Fail("%s (%u samples): y=0x%04x above plateau gave x=%.1f before high edge %.1f",
+                             Name, M, ValueQ, Result, HighEdge);
+                        cmsFreeToneCurve(Reverse);
+                        return 0;
+                    }
+                }
+                else {
+                    if (!BelowPlateau && Result > LowEdge + 1.0) {
+                        Fail("%s (%u samples): y=0x%04x above plateau gave x=%.1f past low edge %.1f",
+                             Name, M, ValueQ, Result, LowEdge);
+                        cmsFreeToneCurve(Reverse);
+                        return 0;
+                    }
+                    if (BelowPlateau && Result < HighEdge - 1.0) {
+                        Fail("%s (%u samples): y=0x%04x below plateau gave x=%.1f before high edge %.1f",
+                             Name, M, ValueQ, Result, HighEdge);
+                        cmsFreeToneCurve(Reverse);
+                        return 0;
+                    }
+                }
+
+                // (b) Interpolation accuracy, with the bound taken from the forward curve.
+                if (fabs(Result - Reference) > Bound) {
+                    Fail("%s (%u samples): y=0x%04x x=%.1f, reference %.1f, deviation %.1f over bound %.1f",
+                         Name, M, ValueQ, Result, Reference, fabs(Result - Reference), Bound);
+                    cmsFreeToneCurve(Reverse);
+                    return 0;
+                }
+            }
+        }
+
+        cmsFreeToneCurve(Reverse);
+    }
+
+    return 1;
+}
+
+
+static
+cmsInt32Number CheckInverseFlatAscending(void)
+{
+    cmsToneCurve* Curve = BuildFlatAscending(DbgThread());
+    cmsInt32Number rc = 1;
+
+    if (Curve == NULL) {
+        Fail("Cannot build ascending flat curve");
+        return 0;
+    }
+
+    // Ascending curve: the representative must be the upper (right) end of the flat run.
+    if (!CheckFlatRepresentative("ascending", Curve, REV_PLATEAU, TRUE)) rc = 0;
+    if (!CheckFlatCrossing("ascending", Curve, REV_PLATEAU, TRUE)) rc = 0;
+
+    cmsFreeToneCurve(Curve);
+    return rc;
+}
+
+
+static
+cmsInt32Number CheckInverseFlatDescending(void)
+{
+    cmsToneCurve* Curve = BuildFlatDescending(DbgThread());
+    cmsInt32Number rc = 1;
+    cmsUInt16Number Value = (cmsUInt16Number) (0xFFFF - REV_PLATEAU);
+
+    if (Curve == NULL) {
+        Fail("Cannot build descending flat curve");
+        return 0;
+    }
+
+    // Descending curve: the representative must be the lower (left) end of the flat run.
+    if (!CheckFlatRepresentative("descending", Curve, Value, FALSE)) rc = 0;
+    if (!CheckFlatCrossing("descending", Curve, Value, FALSE)) rc = 0;
+
+    cmsFreeToneCurve(Curve);
+    return rc;
+}
+
+
+// Flat run straddling a parametric / sampled junction.  The junction itself belongs to the flat
+// run, so this distinguishes a junction mis-attribution (the right end would land short of the
+// sampled segment's flat tail, or on the junction x) from plain inverse-table interpolation error
+// (which stays within the forward-slope bound).
+static
+cmsInt32Number CheckInverseFlatJunction(void)
+{
+    cmsToneCurve* Curve = BuildFlatJunction(DbgThread());
+    cmsInt32Number rc = 1;
+    cmsUInt32Number Lo, Hi;
+    cmsFloat64Number dx;
+    cmsFloat64Number RightEdge;
+    cmsFloat64Number Correct, Wrong;
+    cmsUInt32Number i;
+
+    if (Curve == NULL) {
+        Fail("Cannot build junction flat curve");
+        return 0;
+    }
+
+    if (!FindFlatRun(Curve, REV_PLATEAU, &Lo, &Hi)) {
+        Fail("junction: flat run of 0x%04x not found", REV_PLATEAU);
+        cmsFreeToneCurve(Curve);
+        return 0;
+    }
+
+    dx = 65535.0 / (Curve->nEntries - 1);
+    RightEdge = Hi * dx;
+    Correct = RightEdge;
+    Wrong   = Lo * dx;
+
+    // The run must actually straddle the parametric/sampled junction, otherwise the case degenerates.
+    if (!(Lo * dx <= REV_JUNCTION_X1 * 65535.0 && REV_JUNCTION_X1 * 65535.0 <= RightEdge)) {
+        Fail("junction: flat run %u..%u (x %.1f..%.1f) does not straddle junction x %.1f",
+             Lo, Hi, Lo * dx, RightEdge, REV_JUNCTION_X1 * 65535.0);
+        cmsFreeToneCurve(Curve);
+        return 0;
+    }
+
+    for (i = 0; i < NUM_REV_DENSITIES; i++) {
+
+        cmsUInt32Number M = RevDensities[i];
+        cmsToneCurve* Reverse = cmsReverseToneCurveEx(M, Curve);
+        cmsFloat64Number StepY, Pos, Result, Bound;
+        cmsInt32Number Sample;
+
+        if (Reverse == NULL) {
+            Fail("junction: reverse of %u samples returned NULL", M);
+            cmsFreeToneCurve(Curve);
+            return 0;
+        }
+
+        StepY = 65535.0 / (Reverse->nEntries - 1);
+        Pos = REV_PLATEAU / StepY;
+        Sample = (cmsInt32Number) floor(Pos + 0.5);
+
+        if (fabs(Pos - Sample) > 1e-9 || Sample < 0 || Sample >= (cmsInt32Number) Reverse->nEntries) {
+            Fail("junction: value 0x%04x not on reverse grid for %u samples", REV_PLATEAU, M);
+            cmsFreeToneCurve(Reverse);
+            cmsFreeToneCurve(Curve);
+            return 0;
+        }
+
+        Result = (cmsFloat64Number) Reverse->Table16[Sample];
+        Bound  = InverseXBound(Curve, Correct, M);
+
+        // Representative: right end of the run, within the bound.
+        if (fabs(Result - Correct) > Bound) {
+            Fail("junction (%u samples): representative x=%.1f, expected right end %.1f (bound %.1f)",
+                 M, Result, Correct, Bound);
+            cmsFreeToneCurve(Reverse);
+            cmsFreeToneCurve(Curve);
+            return 0;
+        }
+
+        // It must not land on the left end, nor short of the right end by more than the bound
+        // (which is what a junction mis-attribution produces).
+        if (fabs(Result - Wrong) <= Bound) {
+            Fail("junction (%u samples): representative x=%.1f collapsed onto left end %.1f", M, Result, Wrong);
+            cmsFreeToneCurve(Reverse);
+            cmsFreeToneCurve(Curve);
+            return 0;
+        }
+
+        if (RightEdge - Result > Bound) {
+            Fail("junction (%u samples): representative x=%.1f lies %.1f short of the sampled flat tail end %.1f (bound %.1f)",
+                 M, Result, RightEdge - Result, RightEdge, Bound);
+            cmsFreeToneCurve(Reverse);
+            cmsFreeToneCurve(Curve);
+            return 0;
+        }
+
+        cmsFreeToneCurve(Reverse);
+    }
+
+    // Reuse the generic crossing test: it validates the return to the correct monotone interval.
+    if (!CheckFlatCrossing("junction", Curve, REV_PLATEAU, TRUE)) rc = 0;
+
+    cmsFreeToneCurve(Curve);
+    return rc;
+}
+
+
 // Build a parametric sRGB-like curve
 static
 cmsToneCurve* Build_sRGBGamma(void)
@@ -9882,6 +10425,10 @@ int main(int argc, char* argv[])
     Check("Join curves sRGB (Float)", CheckJointFloatCurves_sRGB);
     Check("Join curves sRGB (16 bits)", CheckJoint16Curves_sRGB);
     Check("Join curves sigmoidal", CheckJointCurvesSShaped);
+
+    Check("Inverse of flat curve (ascending)", CheckInverseFlatAscending);
+    Check("Inverse of flat curve (descending)", CheckInverseFlatDescending);
+    Check("Inverse of flat curve (segment junction)", CheckInverseFlatJunction);
 
     // LUT basics
     Check("LUT creation & dup", CheckLUTcreation);
