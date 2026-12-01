@@ -30,6 +30,8 @@
 //----------------------------------------------------------------------------------
 
 // Optimization for 8 bits, Shaper-CLUT (3 inputs only)
+#define PRELIN8_MAX_OUTPUTS 3   // Reference pipeline data below is stored on a per-output basis
+
 typedef struct {
 
     cmsContext ContextID;
@@ -39,6 +41,14 @@ typedef struct {
     cmsUInt16Number rx[256], ry[256], rz[256];
     cmsUInt32Number X0[256], Y0[256], Z0[256];  // Precomputed nodes and offsets for 8-bit input data
 
+    // Neutral axis protection. Device-neutral inputs (r == g == b) are answered
+    // from these tables, which hold the exact 16 bit result of the pipeline
+    // before the curves+CLUT were collapsed into a lookup table. This keeps
+    // grays, and therefore the black and white endpoints, free of the
+    // resampling error that the rest of the table may carry.
+    cmsBool       HasNeutral;
+    cmsUInt32Number NeutralOut;
+    cmsUInt16Number Neutral[256][PRELIN8_MAX_OUTPUTS];
 
 } Prelin8Data;
 
@@ -867,9 +877,12 @@ void SlopeLimiting(cmsToneCurve* g)
 }
 
 
-// Precomputes tables for 8-bit on input devicelink.
+// Precomputes tables for 8-bit on input devicelink. If Neutral is not NULL it
+// must point to a 256 x nOut results table which is copied verbatim; that table
+// is the exact answer of the original pipeline along the device neutral axis.
 static
-Prelin8Data* PrelinOpt8alloc(cmsContext ContextID, const cmsInterpParams* p, cmsToneCurve* G[3])
+Prelin8Data* PrelinOpt8alloc(cmsContext ContextID, const cmsInterpParams* p, cmsToneCurve* G[3],
+                             const cmsUInt16Number* Neutral, cmsUInt32Number nOut)
 {
     int i;
     cmsUInt16Number Input[3];
@@ -917,6 +930,13 @@ Prelin8Data* PrelinOpt8alloc(cmsContext ContextID, const cmsInterpParams* p, cms
     p8 ->ContextID = ContextID;
     p8 ->p = p;
 
+    if (Neutral != NULL && nOut > 0 && nOut <= PRELIN8_MAX_OUTPUTS) {
+
+        p8 ->HasNeutral = TRUE;
+        p8 ->NeutralOut = nOut;
+        memcpy(p8 ->Neutral, Neutral, 256 * nOut * sizeof(cmsUInt16Number));
+    }
+
     return p8;
 }
 
@@ -956,6 +976,16 @@ void PrelinEval8(CMSREGISTER const cmsUInt16Number Input[],
     g = (cmsUInt8Number) (Input[1] >> 8);
     b = (cmsUInt8Number) (Input[2] >> 8);
 
+    // Neutral axis protection. Device-neutral colors are reproduced from the
+    // precalculated table, so no interpolation error is introduced on grays.
+    if (p8 ->HasNeutral && (cmsUInt32Number) TotalOut == p8 ->NeutralOut && r == g && g == b) {
+
+        for (OutChan = 0; OutChan < TotalOut; OutChan++)
+            Output[OutChan] = p8 ->Neutral[r][OutChan];
+
+        return;
+    }
+
     X0 = (cmsS15Fixed16Number) p8->X0[r];
     Y0 = (cmsS15Fixed16Number) p8->Y0[g];
     Z0 = (cmsS15Fixed16Number) p8->Z0[b];
@@ -967,7 +997,6 @@ void PrelinEval8(CMSREGISTER const cmsUInt16Number Input[],
     X1 = X0 + (cmsS15Fixed16Number)((rx == 0) ? 0 :  p ->opta[2]);
     Y1 = Y0 + (cmsS15Fixed16Number)((ry == 0) ? 0 :  p ->opta[1]);
     Z1 = Z0 + (cmsS15Fixed16Number)((rz == 0) ? 0 :  p ->opta[0]);
-
 
     // These are the 6 Tetrahedral
     for (OutChan=0; OutChan < TotalOut; OutChan++) {
@@ -1213,18 +1242,10 @@ cmsBool OptimizeByComputingLinearization(cmsPipeline** Lut, cmsUInt32Number Inte
     OptimizedPrelinCurves = _cmsStageGetPtrToCurveSet(OptimizedPrelinMpe);
     OptimizedPrelinCLUT   = (_cmsStageCLutData*) OptimizedCLUTmpe ->Data;
 
-    // Set the evaluator if 8-bit
-    if (_cmsFormatterIs8bit(*InputFormat)) {
-
-        Prelin8Data* p8 = PrelinOpt8alloc(OptimizedLUT ->ContextID,
-                                                OptimizedPrelinCLUT ->Params,
-                                                OptimizedPrelinCurves);
-        if (p8 == NULL) goto Error;
-
-        _cmsPipelineSetOptimizationParameters(OptimizedLUT, PrelinEval8, (void*) p8, Prelin8free, Prelin8dup);
-
-    }
-    else
+    // The 16 bit evaluator can be installed right away. The 8 bit one needs the
+    // white point fixup to be applied first, since its neutral axis table has
+    // to reflect the corrected end point.
+    if (!_cmsFormatterIs8bit(*InputFormat))
     {
         Prelin16Data* p16 = PrelinOpt16alloc(OptimizedLUT ->ContextID,
             OptimizedPrelinCLUT ->Params,
@@ -1233,7 +1254,6 @@ cmsBool OptimizeByComputingLinearization(cmsPipeline** Lut, cmsUInt32Number Inte
         if (p16 == NULL) goto Error;
 
         _cmsPipelineSetOptimizationParameters(OptimizedLUT, PrelinEval16, (void*) p16, PrelinOpt16free, Prelin16dup);
-
     }
 
     // Don't fix white on absolute colorimetric
@@ -1245,6 +1265,67 @@ cmsBool OptimizeByComputingLinearization(cmsPipeline** Lut, cmsUInt32Number Inte
         if (!FixWhiteMisalignment(OptimizedLUT, ColorSpace, OutputColorSpace)) {
 
            goto Error;
+        }
+    }
+
+    // Set the evaluator if 8-bit
+    if (_cmsFormatterIs8bit(*InputFormat)) {
+
+        // Neutral axis protection: sample the original pipeline on the device
+        // neutral ramp. Those are exactly the inputs that later become
+        // r == g == b, and the collapsed table would otherwise resample them
+        // along with everything else, spoiling grays and end points. This has
+        // to be taken from OriginalLut: OptimizedLUT already carries the error
+        // we are trying to avoid.
+        cmsUInt16Number  Neutral[256 * PRELIN8_MAX_OUTPUTS];
+        cmsUInt16Number* NeutralPtr = NULL;
+        cmsUInt32Number  nOut = OptimizedLUT ->OutputChannels;
+
+        if (nOut <= PRELIN8_MAX_OUTPUTS) {
+
+            for (i = 0; i < 256; i++) {
+
+                cmsUInt16Number In16[cmsMAXCHANNELS], Out16[cmsMAXCHANNELS];
+                cmsUInt32Number q;
+
+                for (q = 0; q < OriginalLut ->InputChannels; q++)
+                    In16[q] = FROM_8_TO_16(i);
+
+                cmsPipelineEval16(In16, Out16, OriginalLut);
+
+                for (q = 0; q < nOut; q++)
+                    Neutral[i * nOut + q] = Out16[q];
+            }
+
+            // The white point fixup patches the CLUT, so the end of the axis has
+            // to come from the corrected pipeline instead. At this point the
+            // optimization parameters are not installed yet, so that evaluation
+            // still walks the stage chain.
+            if (!(*dwFlags & cmsFLAGS_NOWHITEONWHITEFIXUP)) {
+
+                cmsUInt16Number In16[cmsMAXCHANNELS], Out16[cmsMAXCHANNELS];
+                cmsUInt32Number q;
+
+                for (q = 0; q < OptimizedLUT ->InputChannels; q++)
+                    In16[q] = FROM_8_TO_16(255);
+
+                cmsPipelineEval16(In16, Out16, OptimizedLUT);
+
+                for (q = 0; q < nOut; q++)
+                    Neutral[255 * nOut + q] = Out16[q];
+            }
+
+            NeutralPtr = Neutral;
+        }
+
+        {
+            Prelin8Data* p8 = PrelinOpt8alloc(OptimizedLUT ->ContextID,
+                                                    OptimizedPrelinCLUT ->Params,
+                                                    OptimizedPrelinCurves,
+                                                    NeutralPtr, nOut);
+            if (p8 == NULL) goto Error;
+
+            _cmsPipelineSetOptimizationParameters(OptimizedLUT, PrelinEval8, (void*) p8, Prelin8free, Prelin8dup);
         }
     }
 

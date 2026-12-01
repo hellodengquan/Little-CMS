@@ -8261,6 +8261,142 @@ int CheckPlanar8opt(void)
     return 1;
 }
 
+
+// Neutral axis protection on the 8 bits shaper + CLUT optimization.
+// The optimized transform collapses curves and CLUT into a lookup table, which
+// used to resample grays along with everything else. Check that the device
+// neutral ramp, its black and white end points and the colored neighbors of the
+// axis all match the unoptimized reference closely.
+static
+cmsFloat64Number AxisMaxDeltaE(cmsHTRANSFORM opt, cmsHTRANSFORM ref, cmsHTRANSFORM toLab,
+                               const cmsUInt8Number in[3])
+{
+    cmsUInt8Number rgbOpt[3], rgbRef[3];
+    cmsCIELab a, b;
+
+    cmsDoTransform(opt, in, rgbOpt, 1);
+    cmsDoTransform(ref, in, rgbRef, 1);
+
+    cmsDoTransform(toLab, rgbOpt, &a, 1);
+    cmsDoTransform(toLab, rgbRef, &b, 1);
+
+    return cmsDeltaE(&a, &b);
+}
+
+static
+int CheckNeutralAxisProtection(void)
+{
+    // Profile pairs whose combination is reduced to prelinearization + CLUT
+    static const char* pairs[][2] = {
+        { "crayons.icc", "test3.icc" },
+        { "test3.icc",   "crayons.icc" },
+        { "test5.icc",   "test3.icc" },
+        { "test4.icc",   "test5.icc" }
+    };
+
+    int rc = 1;
+    unsigned p;
+    cmsHPROFILE hLab = cmsCreateLab4ProfileTHR(DbgThread(), NULL);
+
+    if (hLab == NULL) return 0;
+
+    for (p = 0; p < sizeof(pairs) / sizeof(pairs[0]); p++) {
+
+        cmsHPROFILE hIn, hOut;
+        cmsHTRANSFORM opt = NULL, ref = NULL, toLab = NULL;
+        cmsUInt8Number in[3];
+        cmsFloat64Number maxGray = 0, maxEnds = 0, maxNeigh = 0;
+        int i, k;
+
+        hIn  = cmsOpenProfileFromFileTHR(DbgThread(), pairs[p][0], "r");
+        hOut = cmsOpenProfileFromFileTHR(DbgThread(), pairs[p][1], "r");
+        if (hIn == NULL || hOut == NULL) { rc = 0; break; }
+
+        opt = cmsCreateTransformTHR(DbgThread(), hIn, TYPE_RGB_8, hOut, TYPE_RGB_8,
+                                    INTENT_PERCEPTUAL, cmsFLAGS_NOCACHE);
+        ref = cmsCreateTransformTHR(DbgThread(), hIn, TYPE_RGB_8, hOut, TYPE_RGB_8,
+                                    INTENT_PERCEPTUAL, cmsFLAGS_NOOPTIMIZE | cmsFLAGS_NOCACHE);
+
+        // Bring the 8 bits output of the output profile to Lab for a color difference.
+        toLab = cmsCreateTransformTHR(DbgThread(), hOut, TYPE_RGB_8, hLab, TYPE_Lab_DBL,
+                                      INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOOPTIMIZE | cmsFLAGS_NOCACHE);
+
+        if (opt == NULL || ref == NULL || toLab == NULL) {
+            Fail("Cannot create transforms for %s -> %s", pairs[p][0], pairs[p][1]);
+            rc = 0;
+            goto Next;
+        }
+
+        // The optimized transform must have been reduced to a lookup table.
+        if (cmsPipelineStageCount(cmsGetTransformPipeline(opt)) == 0) {
+            Fail("%s -> %s did not optimize", pairs[p][0], pairs[p][1]);
+            rc = 0;
+            goto Next;
+        }
+
+        // Gray ramp, plus the endpoints on their own.
+        for (i = 0; i < 256; i++) {
+
+            cmsFloat64Number dE;
+
+            in[0] = in[1] = in[2] = (cmsUInt8Number) i;
+            dE = AxisMaxDeltaE(opt, ref, toLab, in);
+
+            if (dE > maxGray) maxGray = dE;
+            if ((i == 0 || i == 255) && dE > maxEnds) maxEnds = dE;
+        }
+
+        // Colored neighbors on both sides of the neutral axis.
+        for (i = 8; i < 256; i += 16) {
+
+            static const int off[][3] = {
+                {  4,  0,  0 }, { -4,  0,  0 }, {  0,  4,  0 }, {  0, -4,  0 },
+                {  0,  0,  4 }, {  0,  0, -4 }, {  8,  8, -8 }, { -8, -8,  8 },
+                { 16,  0,  0 }, {  0, 16,  0 }, {  0,  0, 16 }, { -16,-16, 16 }
+            };
+
+            for (k = 0; k < (int) (sizeof(off) / sizeof(off[0])); k++) {
+
+                int r = i + off[k][0], g = i + off[k][1], b = i + off[k][2];
+                cmsFloat64Number dE;
+
+                if (r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255) continue;
+
+                in[0] = (cmsUInt8Number) r;
+                in[1] = (cmsUInt8Number) g;
+                in[2] = (cmsUInt8Number) b;
+
+                dE = AxisMaxDeltaE(opt, ref, toLab, in);
+                if (dE > maxNeigh) maxNeigh = dE;
+            }
+        }
+
+        // The neutral shortcut answers grays and end points straight from the
+        // precalculated table, so they must be exact. Colored pixels keep the
+        // usual interpolation tolerance.
+        if (maxGray > 0.01 || maxEnds > 0.01) {
+            Fail("%s -> %s: neutral axis dE gray=%f ends=%f", pairs[p][0], pairs[p][1], maxGray, maxEnds);
+            rc = 0;
+        }
+
+        if (maxNeigh > 2.0) {
+            Fail("%s -> %s: colored neighbors dE=%f", pairs[p][0], pairs[p][1], maxNeigh);
+            rc = 0;
+        }
+
+Next:
+        if (opt) cmsDeleteTransform(opt);
+        if (ref) cmsDeleteTransform(ref);
+        if (toLab) cmsDeleteTransform(toLab);
+        cmsCloseProfile(hIn);
+        cmsCloseProfile(hOut);
+    }
+
+    cmsCloseProfile(hLab);
+    return rc;
+}
+
+
 /**
 * Bug reported from float32 to uint16 planar
 */
@@ -9985,6 +10121,7 @@ int main(int argc, char* argv[])
     Check("Set free a tag", CheckRemoveTag);
     Check("Matrix simplification", CheckMatrixSimplify);
     Check("Planar 8 optimization", CheckPlanar8opt);
+    Check("Neutral axis protection", CheckNeutralAxisProtection);
     Check("Planar float to int16", CheckPlanarFloat2int);
 #ifndef CMS_NO_HALF_SUPPORT
     Check("Planar half to int8", CheckPlanarHalf2int8);
