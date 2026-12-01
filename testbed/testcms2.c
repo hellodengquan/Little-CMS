@@ -9056,6 +9056,397 @@ int CheckGamutCheckFloats(void)
 
 
 // --------------------------------------------------------------------------------------------------
+// SOFT PROOFING: round-trip evidence vs. gamut alarm
+// --------------------------------------------------------------------------------------------------
+
+// A soft proofing result mixes two very different kinds of color error:
+//
+//   1. The intrinsic round-trip error of the proofing device: even an in-gamut
+//      color does not come back exactly from a device<->PCS round trip, most
+//      visibly on LUT based profiles where input/output CLUT resolution adds
+//      quantization noise on every conversion.
+//
+//   2. The clipping error of a patch that falls outside the proofing gamut: the
+//      relative-colorimetric forward step cannot represent it, so the value is
+//      pulled onto the gamut boundary.
+//
+// The gamut checker in cmsgmt.c separates both by going twice around the
+// device<->PCS loop and comparing the two delta-E values (see GamutSampler):
+//
+//      LabIn1 --fwd--> Proof1 --rev--> LabOut1 --fwd--> Proof2 --rev--> LabOut2
+//      dE1 = dE(LabIn1, LabOut1),  dE2 = dE(LabOut1, LabOut2)
+//
+// An in-gamut color keeps the same (small, quantization driven) error on both
+// trips, so dE1 ~= dE2. A clipped color is mapped onto the boundary, the first
+// trip carries the whole clipping error and the second trip is stable, so
+// dE1 >> dE2. The tests below build that two-trip evidence independently of
+// the proofing transform (plain Lab<->device transforms) and then assert that
+// the normal soft proofing imaging and the gamut alarm agree with it.
+
+// Build a narrow-gamut, gamma 2.2 matrix-shaper RGB space. Pulling the sRGB
+// style primaries a fixed fraction toward the D65 white point shrinks the
+// gamut without changing its shape; different fractions give nested gamuts.
+static
+cmsHPROFILE Create_NarrowRGB(cmsContext ctx, cmsFloat64Number shrink)
+{
+    cmsToneCurve* Curve[3];
+    cmsHPROFILE hProfile;
+    cmsCIExyY D65;
+    cmsCIExyYTRIPLE Primaries = {{0.6400, 0.3300, 1.0},
+                                 {0.3000, 0.6000, 1.0},
+                                 {0.1500, 0.0600, 1.0}};
+
+    Curve[0] = Curve[1] = Curve[2] = cmsBuildGamma(ctx, 2.2);
+    cmsWhitePointFromTemp(&D65, 6504);
+
+    Primaries.Red.x   = 0.6400 + (D65.x - 0.6400) * shrink;
+    Primaries.Red.y   = 0.3300 + (D65.y - 0.3300) * shrink;
+    Primaries.Green.x = 0.3000 + (D65.x - 0.3000) * shrink;
+    Primaries.Green.y = 0.6000 + (D65.y - 0.6000) * shrink;
+    Primaries.Blue.x  = 0.1500 + (D65.x - 0.1500) * shrink;
+    Primaries.Blue.y  = 0.0600 + (D65.y - 0.0600) * shrink;
+
+    hProfile = cmsCreateRGBProfileTHR(ctx, &D65, &Primaries, Curve);
+    cmsFreeToneCurve(Curve[0]);
+
+    return hProfile;
+}
+
+// Independent two-trip round trip over Lab -> device -> Lab -> device -> Lab.
+// Returns dE1/dE2 as described above, plus the first device encoding.
+static
+void RoundTripEvidence(cmsHTRANSFORM ToDevice, cmsHTRANSFORM ToLab,
+                       const cmsCIELab* LabIn,
+                       cmsFloat64Number* dE1, cmsFloat64Number* dE2,
+                       cmsFloat32Number FirstRGB[3])
+{
+    cmsCIELab LabOut1, LabOut2;
+    cmsFloat32Number Proof1[3], Proof2[3];
+
+    cmsDoTransform(ToDevice, LabIn, Proof1, 1);
+    cmsDoTransform(ToLab, Proof1, &LabOut1, 1);
+
+    cmsDoTransform(ToDevice, &LabOut1, Proof2, 1);
+    cmsDoTransform(ToLab, Proof2, &LabOut2, 1);
+
+    *dE1 = cmsDeltaE(LabIn, &LabOut1);
+    *dE2 = cmsDeltaE(&LabOut1, &LabOut2);
+
+    if (FirstRGB != NULL) {
+        FirstRGB[0] = Proof1[0];
+        FirstRGB[1] = Proof1[1];
+        FirstRGB[2] = Proof1[2];
+    }
+}
+
+// Part 1: on a LUT based device, two patches can share essentially the same
+// first round-trip delta-E while meaning opposite things. The in-gamut patch
+// only suffers CLUT quantization, which repeats on the second trip; the
+// out-of-gamut patch is clipped on the first trip and then stays put. Only the
+// two-trip evidence (and hence the gamut alarm) can tell them apart.
+static
+cmsInt32Number CheckSoftProofingRoundTripEvidence(void)
+{
+    cmsHPROFILE hLab, hDevice, hNull;
+    cmsHTRANSFORM ToDevice, ToLab, Gamut, Soft;
+    cmsUInt16Number Alarm[16] = { 0x0F0F, 0x0F0F, 0x0F0F };
+    cmsCIELab InGamut = { 64.0, -43.0,  68.0 };   // noisy but fully inside the gamut
+    cmsCIELab OutOfGamut = { 52.0, -30.0, 60.0 };  // clipped onto the gamut boundary
+    cmsFloat64Number inE1, inE2, outE1, outE2;
+    cmsUInt8Number alarmByte;
+    cmsFloat32Number softRGB[3];
+
+    hLab    = cmsCreateLab4ProfileTHR(DbgThread(), NULL);
+    hDevice = cmsOpenProfileFromFileTHR(DbgThread(), "test3.icc", "r");
+    hNull   = cmsCreateNULLProfileTHR(DbgThread());
+    if (hLab == NULL || hDevice == NULL || hNull == NULL) return 0;
+
+    // Independent round-trip chain, kept separate from the proofing transforms.
+    ToDevice = cmsCreateTransformTHR(DbgThread(), hLab, TYPE_Lab_DBL, hDevice, TYPE_RGB_FLT,
+                                     INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOCACHE);
+    ToLab    = cmsCreateTransformTHR(DbgThread(), hDevice, TYPE_RGB_FLT, hLab, TYPE_Lab_DBL,
+                                     INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOCACHE);
+    if (ToDevice == NULL || ToLab == NULL) return 0;
+
+    SubTest("Two-trip round-trip evidence on a LUT device");
+
+    RoundTripEvidence(ToDevice, ToLab, &InGamut, &inE1, &inE2, NULL);
+    RoundTripEvidence(ToDevice, ToLab, &OutOfGamut, &outE1, &outE2, NULL);
+
+    // First trips are indistinguishable: same magnitude, well above the noise
+    // floor of a single conversion.
+    if (fabs(inE1 - outE1) > 0.25) {
+        Fail("First round trips should match (%.3f vs %.3f)", inE1, outE1);
+        return 0;
+    }
+    if (inE1 < 2.0) {
+        Fail("In-gamut patch should show non-trivial LUT quantization (%.3f)", inE1);
+        return 0;
+    }
+
+    // Second trips separate them: quantization repeats for the in-gamut patch
+    // (dE2 stays comparable to dE1), while clipping has already settled for the
+    // out-of-gamut patch (dE2 collapses).
+    if (inE2 < inE1 * 0.5) {
+        Fail("In-gamut second trip should keep quantization error (dE1 %.3f, dE2 %.3f)",
+             inE1, inE2);
+        return 0;
+    }
+    if (!(outE2 < outE1 * 0.5)) {
+        Fail("Clipped patch should stabilize on the second trip (dE1 %.3f, dE2 %.3f)",
+             outE1, outE2);
+        return 0;
+    }
+
+    // Gamut alarm: gray byte 0 means in-gamut, the alarm code means clipped.
+    cmsSetAlarmCodes(Alarm);
+
+    Gamut = cmsCreateProofingTransformTHR(DbgThread(), hLab, TYPE_Lab_DBL, hNull, TYPE_GRAY_8,
+                                          hDevice, INTENT_RELATIVE_COLORIMETRIC,
+                                          INTENT_RELATIVE_COLORIMETRIC,
+                                          cmsFLAGS_GAMUTCHECK | cmsFLAGS_NOCACHE);
+    if (Gamut == NULL) return 0;
+
+    cmsDoTransform(Gamut, &InGamut, &alarmByte, 1);
+    if (alarmByte != 0) {
+        Fail("Noisy in-gamut patch must not raise the gamut alarm (%u)", (unsigned) alarmByte);
+        return 0;
+    }
+
+    cmsDoTransform(Gamut, &OutOfGamut, &alarmByte, 1);
+    if (alarmByte != 0x0F) {
+        Fail("Clipped patch must raise the gamut alarm (%u)", (unsigned) alarmByte);
+        return 0;
+    }
+
+    // With the warning switched off (soft proofing only), both patches image
+    // normally through the proofing device instead of being replaced.
+    Soft = cmsCreateProofingTransformTHR(DbgThread(), hLab, TYPE_Lab_DBL, hDevice, TYPE_RGB_FLT,
+                                         hDevice, INTENT_RELATIVE_COLORIMETRIC,
+                                         INTENT_RELATIVE_COLORIMETRIC,
+                                         cmsFLAGS_SOFTPROOFING | cmsFLAGS_NOCACHE);
+    if (Soft == NULL) return 0;
+
+    cmsDoTransform(Soft, &OutOfGamut, softRGB, 1);
+    if (softRGB[0] == 0x0F0F / 65535.0F &&
+        softRGB[1] == 0x0F0F / 65535.0F &&
+        softRGB[2] == 0x0F0F / 65535.0F) {
+        Fail("Soft proofing without gamut check must not paint the alarm color");
+        return 0;
+    }
+    if (softRGB[0] < 0.0F || softRGB[0] > 1.0F ||
+        softRGB[1] < 0.0F || softRGB[1] > 1.0F ||
+        softRGB[2] < 0.0F || softRGB[2] > 1.0F) {
+        Fail("Soft proofing should return an in-gamut encoding of the clipped patch");
+        return 0;
+    }
+
+    cmsDeleteTransform(Soft);
+    cmsDeleteTransform(Gamut);
+    cmsDeleteTransform(ToLab);
+    cmsDeleteTransform(ToDevice);
+    cmsCloseProfile(hNull);
+    cmsCloseProfile(hDevice);
+    cmsCloseProfile(hLab);
+
+    return 1;
+}
+
+// One proofing context: its profiles, alarm code and every transform.
+typedef struct {
+    cmsContext     ctx;
+    cmsHPROFILE    hLab;
+    cmsHPROFILE    hDevice;
+    cmsHPROFILE    hNull;
+    cmsHTRANSFORM  ToDevice;     // independent round-trip evidence
+    cmsHTRANSFORM  ToLab;
+    cmsHTRANSFORM  Gamut;        // gamut check, alarm replacement on
+    cmsHTRANSFORM  Soft;         // soft proofing imaging, alarm replacement off
+    cmsUInt16Number AlarmCode;
+} ProofContext;
+
+static
+cmsBool CreateProofContext(ProofContext* pc, cmsFloat64Number shrink, cmsUInt16Number alarmCode)
+{
+    cmsUInt16Number Alarm[16];
+    int i;
+
+    memset(pc, 0, sizeof(ProofContext));
+    pc->AlarmCode = alarmCode;
+
+    pc->ctx     = cmsCreateContext(NULL, NULL);
+    pc->hLab    = cmsCreateLab4ProfileTHR(pc->ctx, NULL);
+    pc->hDevice = Create_NarrowRGB(pc->ctx, shrink);
+    pc->hNull   = cmsCreateNULLProfileTHR(pc->ctx);
+    if (pc->ctx == NULL || pc->hLab == NULL || pc->hDevice == NULL || pc->hNull == NULL)
+        return FALSE;
+
+    for (i = 0; i < 16; i++) Alarm[i] = alarmCode;
+    cmsSetAlarmCodesTHR(pc->ctx, Alarm);
+
+    pc->ToDevice = cmsCreateTransformTHR(pc->ctx, pc->hLab, TYPE_Lab_DBL, pc->hDevice, TYPE_RGB_FLT,
+                                         INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOCACHE);
+    pc->ToLab    = cmsCreateTransformTHR(pc->ctx, pc->hDevice, TYPE_RGB_FLT, pc->hLab, TYPE_Lab_DBL,
+                                         INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOCACHE);
+    pc->Gamut    = cmsCreateProofingTransformTHR(pc->ctx, pc->hLab, TYPE_Lab_DBL, pc->hNull,
+                                                 TYPE_GRAY_8, pc->hDevice,
+                                                 INTENT_RELATIVE_COLORIMETRIC,
+                                                 INTENT_RELATIVE_COLORIMETRIC,
+                                                 cmsFLAGS_GAMUTCHECK | cmsFLAGS_NOCACHE);
+    pc->Soft     = cmsCreateProofingTransformTHR(pc->ctx, pc->hLab, TYPE_Lab_DBL, pc->hDevice,
+                                                 TYPE_RGB_FLT, pc->hDevice,
+                                                 INTENT_RELATIVE_COLORIMETRIC,
+                                                 INTENT_RELATIVE_COLORIMETRIC,
+                                                 cmsFLAGS_SOFTPROOFING | cmsFLAGS_NOCACHE);
+    if (pc->ToDevice == NULL || pc->ToLab == NULL || pc->Gamut == NULL || pc->Soft == NULL)
+        return FALSE;
+
+    return TRUE;
+}
+
+static
+void FreeProofContext(ProofContext* pc)
+{
+    if (pc->Soft)     cmsDeleteTransform(pc->Soft);
+    if (pc->Gamut)    cmsDeleteTransform(pc->Gamut);
+    if (pc->ToLab)    cmsDeleteTransform(pc->ToLab);
+    if (pc->ToDevice) cmsDeleteTransform(pc->ToDevice);
+    if (pc->hNull)    cmsCloseProfile(pc->hNull);
+    if (pc->hDevice)  cmsCloseProfile(pc->hDevice);
+    if (pc->hLab)     cmsCloseProfile(pc->hLab);
+    if (pc->ctx) {
+        DebugMemDontCheckThis(pc->ctx);
+        cmsDeleteContext(pc->ctx);
+    }
+}
+
+// Part 2: two proofing contexts with nested narrow gamuts process the same
+// patch set interleaved. Each context owns its own alarm code and gamut LUT,
+// so a patch that only exceeds the smaller gamut must alarm in one context and
+// image normally in the other; the warning color can never leak across
+// contexts. Switching the warning off restores normal imaging everywhere.
+static
+cmsInt32Number CheckSoftProofingInterleavedContexts(void)
+{
+    // A is the wider gamut (primaries pulled 55% toward white), B the narrower
+    // one (pulled 30%). The "mild" patch fits B but exceeds A.
+    ProofContext A, B;
+    cmsCIELab Patches[3] = {
+        { 50.0,   0.0,   0.0 },  // gray:      in gamut of both
+        { 70.0,  42.0, -26.0 },  // mild:      out of A, in gamut of B
+        { 55.0,  60.0, -60.0 }   // strong:    out of gamut of both
+    };
+    const cmsFloat64Number ExpectedE1[2][3] = {
+        {  0.0,  6.404, 41.532 },   // context A
+        {  0.0,  0.0,   13.483 }    // context B
+    };
+    const cmsBool ExpectedAlarm[2][3] = {
+        { FALSE, TRUE,  TRUE },     // context A
+        { FALSE, FALSE, TRUE }      // context B
+    };
+    cmsInt32Number p, ctxIdx, rc = 0;
+
+    if (!CreateProofContext(&A, 0.55, 0xAAAA) ||
+        !CreateProofContext(&B, 0.30, 0xBBBB)) goto Done;
+
+    SubTest("Interleaved proofing contexts keep independent round trips and alarms");
+
+    // Drive both contexts alternately over the same patches (A then B for
+    // each patch), so any shared state between the two proofing pipelines
+    // would corrupt the result of the second context.
+    for (p = 0; p < 3; p++) {
+
+        for (ctxIdx = 0; ctxIdx < 2; ctxIdx++) {
+
+            ProofContext* pc = (ctxIdx == 0) ? &A : &B;
+            cmsFloat64Number dE1, dE2;
+            cmsUInt8Number alarmByte;
+            cmsFloat32Number softRGB[3], normalRGB[3];
+            cmsHTRANSFORM Normal;
+            cmsBool expectAlarm = ExpectedAlarm[ctxIdx][p];
+
+            // Independent color evidence from this context's own device space.
+            RoundTripEvidence(pc->ToDevice, pc->ToLab, &Patches[p], &dE1, &dE2, NULL);
+
+            if (fabs(dE1 - ExpectedE1[ctxIdx][p]) > 0.5) {
+                Fail("Context %d patch %d: round-trip dE1 %.3f differs from expected %.3f",
+                     ctxIdx, p, dE1, ExpectedE1[ctxIdx][p]);
+                goto Done;
+            }
+
+            // The evidence must be self-consistent: a warning is only allowed
+            // when the first trip actually moved the patch.
+            if (expectAlarm && dE1 <= 1.0) {
+                Fail("Context %d patch %d: alarm expected but round trip is exact", ctxIdx, p);
+                goto Done;
+            }
+            if (!expectAlarm && dE1 > 1.0) {
+                Fail("Context %d patch %d: no alarm expected but round trip dE1 is %.3f",
+                     ctxIdx, p, dE1);
+                goto Done;
+            }
+
+            // Gamut check result, encoded as the context private alarm color.
+            cmsDoTransform(pc->Gamut, &Patches[p], &alarmByte, 1);
+
+            if (expectAlarm) {
+                cmsUInt8Number expectedByte = (cmsUInt8Number) (pc->AlarmCode >> 8);
+                if (alarmByte != expectedByte) {
+                    Fail("Context %d patch %d: expected own alarm 0x%02X, got 0x%02X",
+                         ctxIdx, p, (unsigned) expectedByte, (unsigned) alarmByte);
+                    goto Done;
+                }
+            }
+            else {
+                if (alarmByte != 0) {
+                    Fail("Context %d patch %d: in-gamut patch raised alarm 0x%02X",
+                         ctxIdx, p, (unsigned) alarmByte);
+                    goto Done;
+                }
+            }
+
+            // Soft proofing with the warning off must image the patch normally.
+            cmsDoTransform(pc->Soft, &Patches[p], softRGB, 1);
+
+            Normal = cmsCreateTransformTHR(pc->ctx, pc->hLab, TYPE_Lab_DBL, pc->hDevice,
+                                           TYPE_RGB_FLT, INTENT_RELATIVE_COLORIMETRIC,
+                                           cmsFLAGS_NOCACHE);
+            if (Normal == NULL) goto Done;
+            cmsDoTransform(Normal, &Patches[p], normalRGB, 1);
+            cmsDeleteTransform(Normal);
+
+            if (softRGB[0] != normalRGB[0] ||
+                softRGB[1] != normalRGB[1] ||
+                softRGB[2] != normalRGB[2]) {
+                Fail("Context %d patch %d: soft proofing changed imaging with the alarm off",
+                     ctxIdx, p);
+                goto Done;
+            }
+
+            // The alarm color must never appear in the soft proofing output.
+            {
+                cmsFloat32Number alarmFloat = pc->AlarmCode / 65535.0F;
+                if (softRGB[0] == alarmFloat &&
+                    softRGB[1] == alarmFloat &&
+                    softRGB[2] == alarmFloat) {
+                    Fail("Context %d patch %d: alarm color leaked into soft proofing output",
+                         ctxIdx, p);
+                    goto Done;
+                }
+            }
+        }
+    }
+
+    rc = 1;
+
+Done:
+    FreeProofContext(&A);
+    FreeProofContext(&B);
+    return rc;
+}
+
+
+// --------------------------------------------------------------------------------------------------
 // P E R F O R M A N C E   C H E C K S
 // --------------------------------------------------------------------------------------------------
 
@@ -10004,7 +10395,9 @@ int main(int argc, char* argv[])
     Check("Corrupted built-in by using cmsWriteRawTag", CheckInducedCorruption);
     Check("Bad CGATS file", CheckBadCGATS);
     Check("Saving linearization devicelink", CheckSaveLinearizationDevicelink);
-    Check("Gamut check on floats", CheckGamutCheckFloats);    
+    Check("Gamut check on floats", CheckGamutCheckFloats);
+    Check("Soft proofing round-trip evidence", CheckSoftProofingRoundTripEvidence);
+    Check("Soft proofing interleaved contexts", CheckSoftProofingInterleavedContexts);
     }
 
     if (DoPluginTests)
