@@ -860,6 +860,13 @@ cmsUInt32Number CMSEXPORT cmsNamedColorCount(const cmsNAMEDCOLORLIST* NamedColor
      return NamedColorList ->nColors;
 }
 
+// Returns the number of device coordinates stored in each entry
+cmsUInt32Number CMSEXPORT cmsNamedColorColorantCount(const cmsNAMEDCOLORLIST* NamedColorList)
+{
+    if (NamedColorList == NULL) return 0;
+    return NamedColorList ->ColorantCount;
+}
+
 // Info about a given color
 cmsBool  CMSEXPORT cmsNamedColorInfo(const cmsNAMEDCOLORLIST* NamedColorList, cmsUInt32Number nColor,
                                      char* Name,
@@ -901,6 +908,268 @@ cmsInt32Number CMSEXPORT cmsNamedColorIndex(const cmsNAMEDCOLORLIST* NamedColorL
     }
 
     return -1;
+}
+
+// Merging of spot color tables ----------------------------------------------------------------------------------
+
+// Copy the n device coordinates of an entry into a full-size array, zero-extending the rest. The
+// merged list has room for ColorantCount colorants, so this keeps every entry readable with the
+// same buffer size regardless of the width of the table it comes from.
+static
+void ExpandColorant(cmsUInt16Number Out[cmsMAXCHANNELS], const cmsUInt16Number In[], cmsUInt32Number n, cmsUInt32Number ColorantCount)
+{
+    cmsUInt32Number i;
+
+    for (i = 0; i < ColorantCount; i++)
+        Out[i] = i < n ? In[i] : (cmsUInt16Number) 0;
+}
+
+// The merged list inherits the decoration of the sources when they agree on it. Otherwise it is
+// left empty unless the caller explicitly provides one.
+static
+void InheritDecoration(char Out[33], const cmsNAMEDCOLORLIST* Lists[], cmsUInt32Number nLists, cmsBool UsePrefix)
+{
+    cmsUInt32Number i;
+    const char* First;
+
+    First = UsePrefix ? Lists[0] ->Prefix : Lists[0] ->Suffix;
+
+    for (i = 1; i < nLists; i++) {
+
+        if (cmsstrcasecmp(First, UsePrefix ? Lists[i] ->Prefix : Lists[i] ->Suffix) != 0) {
+            Out[0] = 0;
+            return;
+        }
+    }
+
+    strncpy(Out, First, 32);
+    Out[32] = 0;
+}
+
+// A small open hash on the case-folded root names, used to fold duplicated inks while merging. It
+// keeps the merge linear even for tables with tens of thousands of entries, where repeated calls
+// to cmsNamedColorIndex() would turn it quadratic. Each slot holds index+1 so that zero still means
+// "empty". Lookups fall back to the linear search if the hash cannot be allocated.
+typedef struct {
+
+    cmsUInt32Number* Buckets;   // Head of each chain, index + 1
+    cmsUInt32Number  nBuckets;  // Always a power of two
+    cmsUInt32Number* Next;      // Next index + 1 in the same chain, one per entry
+    cmsBool          Usable;
+
+} _cmsNameHash;
+
+static
+cmsUInt32Number NameHash(const char* Name)
+{
+    cmsUInt32Number h = 2166136261u;   // FNV-1a
+
+    while (*Name != 0) {
+
+        unsigned char c = (unsigned char) *Name++;
+
+        if (c >= 'A' && c <= 'Z') c = (unsigned char) (c + ('a' - 'A'));
+
+        h ^= c;
+        h *= 16777619u;
+    }
+
+    return h;
+}
+
+static
+void InitNameHash(_cmsNameHash* H, cmsContext ContextID, cmsUInt32Number nEntries)
+{
+    cmsUInt32Number n;
+
+    H ->Usable   = FALSE;
+    H ->Buckets  = NULL;
+    H ->Next     = NULL;
+    H ->nBuckets = 0;
+
+    // Keep the load factor around 0.5, with a sane minimum
+    n = 16;
+    while (n < nEntries && n <= cmsMAXCHANNELS * 4096u) n <<= 1;
+
+    H ->Buckets = (cmsUInt32Number*) _cmsMallocZero(ContextID, n * sizeof(cmsUInt32Number));
+    H ->Next    = (cmsUInt32Number*) _cmsMallocZero(ContextID, (nEntries == 0 ? 1 : nEntries) * sizeof(cmsUInt32Number));
+
+    if (H ->Buckets == NULL || H ->Next == NULL) {
+        if (H ->Buckets) _cmsFree(ContextID, H ->Buckets);
+        if (H ->Next) _cmsFree(ContextID, H ->Next);
+        H ->Buckets = NULL;
+        H ->Next    = NULL;
+        return;
+    }
+
+    H ->nBuckets = n;
+    H ->Usable   = TRUE;
+}
+
+static
+void FreeNameHash(_cmsNameHash* H, cmsContext ContextID)
+{
+    if (H ->Buckets) _cmsFree(ContextID, H ->Buckets);
+    if (H ->Next) _cmsFree(ContextID, H ->Next);
+
+    H ->Buckets = NULL;
+    H ->Next = NULL;
+    H ->Usable = FALSE;
+}
+
+static
+cmsInt32Number LookupName(const _cmsNameHash* H, const cmsNAMEDCOLORLIST* Merged, const char* Name)
+{
+    cmsUInt32Number idx;
+
+    if (!H ->Usable) return cmsNamedColorIndex(Merged, Name);
+
+    idx = H ->Buckets[NameHash(Name) & (H ->nBuckets - 1)];
+    while (idx != 0) {
+
+        cmsUInt32Number i = idx - 1;
+
+        if (cmsstrcasecmp(Name, Merged ->List[i].Name) == 0)
+            return (cmsInt32Number) i;
+
+        idx = H ->Next[i];
+    }
+
+    return -1;
+}
+
+static
+void InsertName(_cmsNameHash* H, const cmsNAMEDCOLORLIST* Merged, cmsUInt32Number Index)
+{
+    cmsUInt32Number b;
+
+    if (!H ->Usable) return;
+
+    b = NameHash(Merged ->List[Index].Name) & (H ->nBuckets - 1);
+    H ->Next[Index] = H ->Buckets[b];
+    H ->Buckets[b]  = Index + 1;
+}
+
+// Merge a number of spot color tables. See lcms2.h for the contract of this function.
+cmsNAMEDCOLORLIST* CMSEXPORT cmsMergeNamedColorLists(cmsContext ContextID,
+                                                     cmsUInt32Number nLists,
+                                                     const cmsNAMEDCOLORLIST* Lists[],
+                                                     cmsNamedColorMergePolicy Policy,
+                                                     const char* Prefix,
+                                                     const char* Suffix)
+{
+    cmsUInt32Number i, j, k, nColors, ColorantCount;
+    cmsNAMEDCOLORLIST* Merged;
+    char PrefixBuf[33], SuffixBuf[33];
+    _cmsNameHash Hash;
+
+    Hash.Usable = FALSE;
+    Hash.Buckets = Hash.Next = NULL;
+    Hash.nBuckets = 0;
+
+    if (nLists == 0 || Lists == NULL) return NULL;
+
+    if (Policy != cmsNAMEDCOLOR_FIRST_WINS &&
+        Policy != cmsNAMEDCOLOR_LAST_WINS &&
+        Policy != cmsNAMEDCOLOR_KEEP_ALL) return NULL;
+
+    // First pass: validate the sources and find out the widest device representation. The merged
+    // table uses it, so that every entry can be read back with a single buffer size even when the
+    // sources were produced for different devices. Narrower tables are zero-extended.
+    ColorantCount = 0;
+    nColors = 0;
+
+    for (i = 0; i < nLists; i++) {
+
+        cmsUInt32Number Count;
+
+        if (Lists[i] == NULL) return NULL;
+
+        if (Lists[i] ->ColorantCount > cmsMAXCHANNELS) return NULL;
+
+        if (Lists[i] ->ColorantCount > ColorantCount)
+            ColorantCount = Lists[i] ->ColorantCount;
+
+        Count = cmsNamedColorCount(Lists[i]);
+
+        // The merged list can never hold more entries than all sources together. Reject rather
+        // than let the sum wrap around.
+        if (nColors > 0xFFFFFFFFu - Count) return NULL;
+        nColors += Count;
+    }
+
+    // Work out the decoration of the merged table
+    if (Prefix != NULL) {
+        strncpy(PrefixBuf, Prefix, 32);
+        PrefixBuf[32] = 0;
+    }
+    else
+        InheritDecoration(PrefixBuf, Lists, nLists, TRUE);
+
+    if (Suffix != NULL) {
+        strncpy(SuffixBuf, Suffix, 32);
+        SuffixBuf[32] = 0;
+    }
+    else
+        InheritDecoration(SuffixBuf, Lists, nLists, FALSE);
+
+    Merged = cmsAllocNamedColorList(ContextID, nColors, ColorantCount, PrefixBuf, SuffixBuf);
+    if (Merged == NULL) return NULL;
+
+    // Only the policies that fold duplicates need to know which names are already present
+    if (Policy != cmsNAMEDCOLOR_KEEP_ALL)
+        InitNameHash(&Hash, ContextID, nColors);
+
+    for (i = 0; i < nLists; i++) {
+
+        const cmsNAMEDCOLORLIST* Source = Lists[i];
+        cmsUInt32Number SourceCount = cmsNamedColorCount(Source);
+
+        for (j = 0; j < SourceCount; j++) {
+
+            const _cmsNAMEDCOLOR* Entry = &Source ->List[j];
+            cmsInt32Number Existing = -1;
+            cmsUInt16Number PCS[3];
+            cmsUInt16Number Colorant[cmsMAXCHANNELS];
+
+            if (Policy != cmsNAMEDCOLOR_KEEP_ALL)
+                Existing = LookupName(&Hash, Merged, Entry ->Name);
+
+            if (Existing < 0) {
+
+                // New ink: append it, widening the device representation to ColorantCount
+                ExpandColorant(Colorant, Entry ->DeviceColorant, Source ->ColorantCount, ColorantCount);
+                for (k = 0; k < 3; k++) PCS[k] = Entry ->PCS[k];
+
+                if (!cmsAppendNamedColor(Merged, Entry ->Name, PCS, Colorant)) {
+                    FreeNameHash(&Hash, ContextID);
+                    cmsFreeNamedColorList(Merged);
+                    return NULL;
+                }
+
+                if (Policy != cmsNAMEDCOLOR_KEEP_ALL)
+                    InsertName(&Hash, Merged, Merged ->nColors - 1);
+            }
+            else if (Policy == cmsNAMEDCOLOR_LAST_WINS) {
+
+                // Known ink: replace its data in place so the index does not move
+                _cmsNAMEDCOLOR* Target = &Merged ->List[Existing];
+
+                ExpandColorant(Colorant, Entry ->DeviceColorant, Source ->ColorantCount, ColorantCount);
+
+                for (k = 0; k < 3; k++)
+                    Target ->PCS[k] = Entry ->PCS[k];
+
+                for (k = 0; k < ColorantCount; k++)
+                    Target ->DeviceColorant[k] = Colorant[k];
+            }
+
+            // cmsNAMEDCOLOR_FIRST_WINS leaves the existing entry untouched
+        }
+    }
+
+    FreeNameHash(&Hash, ContextID);
+    return Merged;
 }
 
 // MPE support -----------------------------------------------------------------------------------------------------------------

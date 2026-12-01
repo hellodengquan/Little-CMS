@@ -3830,12 +3830,348 @@ Error:
     return rc;
 }
 
+// Build a spot color table with a given decoration and device width. Names are numbered from Base
+// so overlapping names can be created on purpose.
+static
+cmsNAMEDCOLORLIST* MakeSpotTable(cmsUInt32Number ColorantCount, const char* Prefix, const char* Suffix,
+                                 cmsInt32Number Base, cmsInt32Number n, cmsUInt16Number PCSSeed, cmsUInt16Number ColorantSeed)
+{
+    cmsNAMEDCOLORLIST* nc;
+    cmsInt32Number i;
+    cmsUInt32Number j;
+    char Name[cmsMAX_PATH];
+    cmsUInt16Number PCS[3];
+    cmsUInt16Number Colorant[cmsMAXCHANNELS];
 
+    nc = cmsAllocNamedColorList(DbgThread(), 0, ColorantCount, Prefix, Suffix);
+    if (nc == NULL) return NULL;
+
+    for (i = 0; i < n; i++) {
+
+        sprintf(Name, "Ink %d", Base + i);
+
+        for (j = 0; j < 3; j++)
+            PCS[j] = (cmsUInt16Number) (PCSSeed + i + j);
+
+        for (j = 0; j < cmsMAXCHANNELS; j++)
+            Colorant[j] = (cmsUInt16Number) (ColorantSeed + i + j);
+
+        if (!cmsAppendNamedColor(nc, Name, PCS, Colorant)) {
+            cmsFreeNamedColorList(nc);
+            return NULL;
+        }
+    }
+
+    return nc;
+}
+
+// Read one entry back and check name, PCS and the device coordinates that matter. Coordinates of
+// the source table that fall beyond its own width must read as zero in the merged table, which is
+// the zero-extension the merge performs when widening narrower tables.
+static
+cmsInt32Number CheckMergedEntry(const cmsNAMEDCOLORLIST* nc, cmsInt32Number idx, const char* ExpectedName,
+                                cmsUInt16Number PCSSeed, cmsUInt16Number ColorantSeed,
+                                cmsUInt32Number ExpectedWidth, cmsUInt16Number ExpectedBase)
+{
+    char Name[cmsMAX_PATH];
+    cmsUInt16Number PCS[3];
+    cmsUInt16Number Colorant[cmsMAXCHANNELS];
+    cmsUInt32Number j, MergedWidth;
+
+    memset(Colorant, 0xAA, sizeof(Colorant));
+
+    if (!cmsNamedColorInfo(nc, (cmsUInt32Number) idx, Name, NULL, NULL, PCS, Colorant)) {
+        Fail("Unable to read merged entry %d", idx);
+        return 0;
+    }
+
+    if (strcmp(Name, ExpectedName) != 0) {
+        Fail("Wrong name at %d: got '%s', expected '%s'", idx, Name, ExpectedName);
+        return 0;
+    }
+
+    for (j = 0; j < 3; j++) {
+        if (PCS[j] != (cmsUInt16Number) (PCSSeed + ExpectedBase + j))  {
+            Fail("Wrong PCS at %d[%u]", idx, j);
+            return 0;
+        }
+    }
+
+    MergedWidth = cmsNamedColorColorantCount(nc);
+    for (j = 0; j < MergedWidth; j++) {
+
+        cmsUInt16Number Expected = (j < ExpectedWidth) ? (cmsUInt16Number) (ColorantSeed + ExpectedBase + j) : 0;
+
+        if (Colorant[j] != Expected) {
+            Fail("Wrong colorant at %d[%u]: got %u, expected %u", idx, j, Colorant[j], Expected);
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+// Merge spot color tables that use different prefixes/suffixes and different device widths.
+static
+cmsInt32Number CheckMergeNamedColorLists(void)
+{
+    cmsNAMEDCOLORLIST* a = NULL, *b = NULL, *c = NULL, *m = NULL;
+    cmsNAMEDCOLORLIST* lists[3];
+    cmsInt32Number rc = 0, idx;
+    char Prefix[33], Suffix[33];
+    cmsUInt16Number PCS[3];
+    cmsUInt16Number Colorant[cmsMAXCHANNELS];
+    cmsUInt32Number i;
+
+    // A is a 4-ink (CMYK) table, B is a wider 5-ink table and C is a 3-ink table. A and B share
+    // some ink names on purpose, while C only adds new ones.
+    a = MakeSpotTable(4, "PANTONE", "C", 0,  3, 100, 200);
+    b = MakeSpotTable(5, "HKS",     "K", 1,  3, 300, 400);   // Ink 1 and Ink 2 clash with A
+    c = MakeSpotTable(3, "TOYO",    "D", 10, 2, 500, 600);
+    if (a == NULL || b == NULL || c == NULL) { Fail("Unable to build the source tables"); goto Cleanup; }
+
+    lists[0] = a; lists[1] = b; lists[2] = c;
+
+    // --- FIRST_WINS: the first definition of a duplicated ink is preserved ---------------
+
+    m = cmsMergeNamedColorLists(DbgThread(), 3, (const cmsNAMEDCOLORLIST**) lists, cmsNAMEDCOLOR_FIRST_WINS, NULL, NULL);
+    if (m == NULL) { Fail("Merge (first wins) failed"); goto Cleanup; }
+
+    if (cmsNamedColorColorantCount(m) != 5) { Fail("Wrong merged width: %u", cmsNamedColorColorantCount(m)); goto Cleanup; }
+    if (cmsNamedColorCount(m) != 6) { Fail("Wrong merged count (first wins): %u", cmsNamedColorCount(m)); goto Cleanup; }
+
+    // Sources disagree on decoration, so the merged table must have none
+    if (!cmsNamedColorInfo(m, 0, NULL, Prefix, Suffix, NULL, NULL)) { Fail("Unable to read decoration"); goto Cleanup; }
+    if (Prefix[0] != 0 || Suffix[0] != 0) { Fail("Decoration should be empty when sources disagree"); goto Cleanup; }
+
+    // Order is by first appearance and the clashing inks keep A's data (table A is 4-wides, so
+    // its fifth slot is zero-filled by the widening; B entries keep all 5 coordinates)
+    if (!CheckMergedEntry(m, 0, "Ink 0", 100, 200, 4, 0)) goto Cleanup;
+    if (!CheckMergedEntry(m, 1, "Ink 1", 100, 200, 4, 1)) goto Cleanup;
+    if (!CheckMergedEntry(m, 2, "Ink 2", 100, 200, 4, 2)) goto Cleanup;
+    if (!CheckMergedEntry(m, 3, "Ink 3", 300, 400, 5, 2)) goto Cleanup;   // only on B (B base 1 + 2)
+    if (!CheckMergedEntry(m, 4, "Ink 10", 500, 600, 3, 0)) goto Cleanup;
+    if (!CheckMergedEntry(m, 5, "Ink 11", 500, 600, 3, 1)) goto Cleanup;
+
+    // Index -> data must remain consistent after the merge
+    idx = cmsNamedColorIndex(m, "Ink 10");
+    if (idx != 4) { Fail("Wrong index after merge: %d", idx); goto Cleanup; }
+    if (!cmsNamedColorInfo(m, (cmsUInt32Number) idx, NULL, NULL, NULL, PCS, Colorant)) { Fail("Unable to read by index"); goto Cleanup; }
+    if (PCS[0] != 500 || Colorant[0] != 600) { Fail("Index does not resolve to the expected entry"); goto Cleanup; }
+
+    cmsFreeNamedColorList(m); m = NULL;
+
+    // --- LAST_WINS: the last definition replaces data but keeps the first position ---------
+
+    m = cmsMergeNamedColorLists(DbgThread(), 3, (const cmsNAMEDCOLORLIST**) lists, cmsNAMEDCOLOR_LAST_WINS, NULL, NULL);
+    if (m == NULL) { Fail("Merge (last wins) failed"); goto Cleanup; }
+
+    if (cmsNamedColorCount(m) != 6) { Fail("Wrong merged count (last wins): %u", cmsNamedColorCount(m)); goto Cleanup; }
+
+    // Ink 1 and Ink 2 now carry B's values, but stay at their original positions
+    if (!CheckMergedEntry(m, 1, "Ink 1", 300, 400, 5, 0)) goto Cleanup;
+    if (!CheckMergedEntry(m, 2, "Ink 2", 300, 400, 5, 1)) goto Cleanup;
+    if (!CheckMergedEntry(m, 0, "Ink 0", 100, 200, 4, 0)) goto Cleanup;   // untouched
+
+    idx = cmsNamedColorIndex(m, "Ink 2");
+    if (idx != 2) { Fail("Last wins moved an index: %d", idx); goto Cleanup; }
+
+    cmsFreeNamedColorList(m); m = NULL;
+
+    // --- KEEP_ALL: duplicates are preserved ----------------------------------------------
+
+    m = cmsMergeNamedColorLists(DbgThread(), 3, (const cmsNAMEDCOLORLIST**) lists, cmsNAMEDCOLOR_KEEP_ALL, NULL, NULL);
+    if (m == NULL) { Fail("Merge (keep all) failed"); goto Cleanup; }
+
+    if (cmsNamedColorCount(m) != 8) { Fail("Wrong merged count (keep all): %u", cmsNamedColorCount(m)); goto Cleanup; }
+    // Appearance order: A(3), then B(3), then C(2). Duplicates are not folded.
+    if (!CheckMergedEntry(m, 1, "Ink 1", 100, 200, 4, 1)) goto Cleanup;   // A's copy
+    if (!CheckMergedEntry(m, 3, "Ink 1", 300, 400, 5, 0)) goto Cleanup;   // B's copy, kept separately
+    if (!CheckMergedEntry(m, 4, "Ink 2", 300, 400, 5, 1)) goto Cleanup;   // B's copy of Ink 2
+    if (!CheckMergedEntry(m, 6, "Ink 10", 500, 600, 3, 0)) goto Cleanup;
+    if (cmsNamedColorIndex(m, "Ink 1") != 1) { Fail("Keep all lookup should return the first occurrence"); goto Cleanup; }
+
+    cmsFreeNamedColorList(m); m = NULL;
+
+    // --- Explicit decoration and a narrow result ------------------------------------------
+
+    lists[0] = c;   // only C, width 3
+    m = cmsMergeNamedColorLists(DbgThread(), 1, (const cmsNAMEDCOLORLIST**) lists, cmsNAMEDCOLOR_FIRST_WINS, "MERGED", "SET");
+    if (m == NULL) { Fail("Single source merge failed"); goto Cleanup; }
+
+    if (cmsNamedColorColorantCount(m) != 3) { Fail("Wrong width for narrow source"); goto Cleanup; }
+    if (!cmsNamedColorInfo(m, 0, NULL, Prefix, Suffix, NULL, NULL)) { Fail("Unable to read decoration"); goto Cleanup; }
+    if (strcmp(Prefix, "MERGED") != 0 || strcmp(Suffix, "SET") != 0) { Fail("Explicit decoration ignored"); goto Cleanup; }
+    if (!CheckMergedEntry(m, 0, "Ink 10", 500, 600, 3, 0)) goto Cleanup;
+
+    cmsFreeNamedColorList(m); m = NULL;
+
+    // --- Inherited decoration when all sources agree ---------------------------------------
+
+    {
+        cmsNAMEDCOLORLIST* d1 = MakeSpotTable(4, "INHERIT", "X", 20, 2, 10, 20);
+        cmsNAMEDCOLORLIST* d2 = MakeSpotTable(2, "INHERIT", "X", 30, 2, 10, 20);
+        cmsNAMEDCOLORLIST* both[2];
+
+        if (d1 == NULL || d2 == NULL) { if (d1) cmsFreeNamedColorList(d1); if (d2) cmsFreeNamedColorList(d2); Fail("Unable to build inherit sources"); goto Cleanup; }
+
+        both[0] = d1; both[1] = d2;
+        m = cmsMergeNamedColorLists(DbgThread(), 2, (const cmsNAMEDCOLORLIST**) both, cmsNAMEDCOLOR_FIRST_WINS, NULL, NULL);
+        cmsFreeNamedColorList(d1);
+        cmsFreeNamedColorList(d2);
+
+        if (m == NULL) { Fail("Inherit merge failed"); goto Cleanup; }
+        if (cmsNamedColorColorantCount(m) != 4) { Fail("Wrong width when inheriting"); goto Cleanup; }
+        if (!cmsNamedColorInfo(m, 0, NULL, Prefix, Suffix, NULL, NULL)) { Fail("Unable to read decoration"); goto Cleanup; }
+        if (strcmp(Prefix, "INHERIT") != 0 || strcmp(Suffix, "X") != 0) { Fail("Decoration not inherited"); goto Cleanup; }
+
+        cmsFreeNamedColorList(m); m = NULL;
+    }
+
+    // --- Larger case: many inks, partial overlap, exercise the hash-based folding -------------
+
+    {
+        const cmsInt32Number N = 3000;   // each table
+        const cmsInt32Number Overlap = 1000;
+        cmsNAMEDCOLORLIST* e1 = MakeSpotTable(4, "BIG", "A", 0, N, 0, 0);
+        cmsNAMEDCOLORLIST* e2 = MakeSpotTable(6, "BIG", "B", N - Overlap, N, 0, 0);
+        cmsNAMEDCOLORLIST* pair[2];
+
+        if (e1 == NULL || e2 == NULL) {
+            if (e1) cmsFreeNamedColorList(e1);
+            if (e2) cmsFreeNamedColorList(e2);
+            Fail("Unable to build large sources");
+            goto Cleanup;
+        }
+
+        pair[0] = e1; pair[1] = e2;
+
+        m = cmsMergeNamedColorLists(DbgThread(), 2, (const cmsNAMEDCOLORLIST**) pair, cmsNAMEDCOLOR_FIRST_WINS, NULL, NULL);
+        if (m == NULL) {
+            cmsFreeNamedColorList(e1); cmsFreeNamedColorList(e2);
+            Fail("Large merge failed");
+            goto Cleanup;
+        }
+
+        // First wins folds the overlap: e1 holds 0..N-1 and e2 holds N-Overlap..2N-Overlap-1,
+        // so the distinct names are 0..2N-Overlap-1 in first-appearance order.
+        if (cmsNamedColorCount(m) != (cmsUInt32Number) (2 * N - Overlap)) {
+            Fail("Large merge folded wrong: %u", cmsNamedColorCount(m));
+            cmsFreeNamedColorList(m); m = NULL; cmsFreeNamedColorList(e1); cmsFreeNamedColorList(e2);
+            goto Cleanup;
+        }
+        if (cmsNamedColorColorantCount(m) != 6) { Fail("Large merge width wrong"); cmsFreeNamedColorList(m); m = NULL; cmsFreeNamedColorList(e1); cmsFreeNamedColorList(e2); goto Cleanup; }
+
+        // Every name must still resolve to its first appearance position
+        for (idx = 0; idx < 2 * N - Overlap; idx++) {
+            char Expected[cmsMAX_PATH];
+            cmsInt32Number Found;
+
+            sprintf(Expected, "Ink %d", (int) idx);
+            Found = cmsNamedColorIndex(m, Expected);
+            if (Found < 0) { Fail("Large merge lost '%s'", Expected); break; }
+
+            // Below N the ink comes from e1 at its own position; above it comes from e2, where the
+            // overlapping range was already taken by e1, so it lands after e1's entries.
+            if (idx < N) {
+                if (Found != idx) { Fail("Large merge index wrong for '%s': %d", Expected, Found); break; }
+            }
+        }
+
+        cmsFreeNamedColorList(m); m = NULL;
+        cmsFreeNamedColorList(e1);
+        cmsFreeNamedColorList(e2);
+
+        if (idx != 2 * N - Overlap) goto Cleanup;
+    }
+
+    // --- Round trip through a real ncl2 tag ------------------------------------------------
+    // The merged table is written to a profile and read back. This proves the unified width is
+    // serialized correctly and that index -> PCS/device coordinates survive a save/load cycle even
+    // though the sources were merged from tables of different widths.
+
+    {
+        cmsHPROFILE h;
+        cmsNAMEDCOLORLIST* readback;
+        cmsNAMEDCOLORLIST* src1 = MakeSpotTable(3, "RT", "A", 0, 2, 700, 800);
+        cmsNAMEDCOLORLIST* src2 = MakeSpotTable(5, "RT", "A", 0, 2, 700, 800);   // same names, wider
+        cmsNAMEDCOLORLIST* rt[2];
+
+        if (src1 == NULL || src2 == NULL) {
+            if (src1) cmsFreeNamedColorList(src1);
+            if (src2) cmsFreeNamedColorList(src2);
+            Fail("Unable to build round-trip sources");
+            goto Cleanup;
+        }
+
+        rt[0] = src1; rt[1] = src2;
+        m = cmsMergeNamedColorLists(DbgThread(), 2, (const cmsNAMEDCOLORLIST**) rt, cmsNAMEDCOLOR_FIRST_WINS, NULL, NULL);
+        cmsFreeNamedColorList(src1);
+        cmsFreeNamedColorList(src2);
+
+        if (m == NULL) { Fail("Round-trip merge failed"); goto Cleanup; }
+        if (cmsNamedColorCount(m) != 2 || cmsNamedColorColorantCount(m) != 5) { Fail("Round-trip merge shape wrong"); goto Cleanup; }
+
+        h = cmsOpenProfileFromFileTHR(DbgThread(), "merged_named.icc", "w");
+        if (h == NULL) { Fail("Unable to create profile"); goto Cleanup; }
+
+        cmsSetProfileVersion(h, 4.3);
+        cmsSetDeviceClass(h, cmsSigNamedColorClass);
+        cmsSetColorSpace(h, cmsSig5colorData);
+        cmsSetPCS(h, cmsSigLabData);
+
+        if (!cmsWriteTag(h, cmsSigNamedColor2Tag, m)) { Fail("Unable to write ncl2 tag"); cmsCloseProfile(h); goto Cleanup; }
+        cmsCloseProfile(h);
+
+        cmsFreeNamedColorList(m); m = NULL;
+
+        h = cmsOpenProfileFromFileTHR(DbgThread(), "merged_named.icc", "r");
+        if (h == NULL) { Fail("Unable to reopen profile"); goto Cleanup; }
+
+        readback = (cmsNAMEDCOLORLIST*) cmsReadTag(h, cmsSigNamedColor2Tag);
+        if (readback == NULL) { Fail("Unable to read ncl2 tag back"); cmsCloseProfile(h); goto Cleanup; }
+
+        if (cmsNamedColorColorantCount(readback) != 5) { Fail("Wrong width after round trip"); }
+        else if (cmsNamedColorIndex(readback, "Ink 1") != 1) { Fail("Wrong index after round trip"); }
+        else if (!CheckMergedEntry(readback, 1, "Ink 1", 700, 800, 3, 1)) { cmsCloseProfile(h); goto Cleanup; }
+        else {
+            // Entries came from the 3-coordinate source under first-wins, so slots 3 and 4 must
+            // have come back as zero even though the table was serialized as 5-wide
+            if (!CheckMergedEntry(readback, 0, "Ink 0", 700, 800, 3, 0)) { cmsCloseProfile(h); goto Cleanup; }
+        }
+
+        cmsCloseProfile(h);
+        remove("merged_named.icc");
+    }
+
+    // --- Invalid arguments ---------------------------------------------------------------
+
+    if (cmsMergeNamedColorLists(DbgThread(), 0, (const cmsNAMEDCOLORLIST**) lists, cmsNAMEDCOLOR_FIRST_WINS, NULL, NULL) != NULL) {
+        Fail("Zero lists should be rejected");
+        goto Cleanup;
+    }
+    lists[0] = NULL;
+    if (cmsMergeNamedColorLists(DbgThread(), 1, (const cmsNAMEDCOLORLIST**) lists, cmsNAMEDCOLOR_FIRST_WINS, NULL, NULL) != NULL) {
+        Fail("NULL list should be rejected");
+        goto Cleanup;
+    }
+
+    rc = 1;
+
+Cleanup:
+    if (m != NULL) cmsFreeNamedColorList(m);
+    if (a != NULL) cmsFreeNamedColorList(a);
+    if (b != NULL) cmsFreeNamedColorList(b);
+    if (c != NULL) cmsFreeNamedColorList(c);
+
+    cmsUNUSED_PARAMETER(i);
+    return rc;
+}
 
 // For educational purposes ONLY. No error checking is performed!
 static
 cmsInt32Number CreateNamedColorProfile(void)
-{     
+{
     // Color list database
     cmsNAMEDCOLORLIST* colors = cmsAllocNamedColorList(0, 10, 4, "PANTONE", "TCX");
 
@@ -9917,6 +10253,7 @@ int main(int argc, char* argv[])
 
     // Named color
     Check("Named color lists", CheckNamedColorList);
+    Check("Merge named color lists", CheckMergeNamedColorLists);
     Check("Create named color profile", CreateNamedColorProfile);
 
 

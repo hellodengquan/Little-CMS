@@ -1145,6 +1145,7 @@ END;
 
 
 LPcmsNAMEDCOLORLIST = Pointer;
+LPLPcmsNAMEDCOLORLIST = ^LPcmsNAMEDCOLORLIST;
 
 FUNCTION cmsAllocNamedColorList(ContextID: cmsContext; n, ColorantCount :cmsUInt32Number;
                                                            Prefix, Suffix: PAnsiChar): LPcmsNAMEDCOLORLIST; StdCall;
@@ -1160,6 +1161,19 @@ FUNCTION cmsNamedColorIndex(v: LPcmsNAMEDCOLORLIST; Name: PAnsiChar): cmsInt32Nu
 FUNCTION cmsNamedColorInfo(v: LPcmsNAMEDCOLORLIST; nColor : cmsUInt32Number;
                                                       Name,Prefix, Suffix : PAnsiChar;
                                                        PCS, Colorant : LPcmsUInt16NumberArray): cmsBool; StdCall;
+
+FUNCTION cmsNamedColorColorantCount(v: LPcmsNAMEDCOLORLIST): cmsUInt32Number; StdCall;
+
+// Policy applied to duplicated ink names when merging spot color tables
+TYPE
+    cmsNamedColorMergePolicy = (cmsNAMEDCOLOR_FIRST_WINS = 0,
+                                cmsNAMEDCOLOR_LAST_WINS  = 1,
+                                cmsNAMEDCOLOR_KEEP_ALL   = 2 );
+
+FUNCTION cmsMergeNamedColorLists(ContextID: cmsContext; nLists: cmsUInt32Number;
+                                                         Lists: LPLPcmsNAMEDCOLORLIST;
+                                                         Policy: cmsNamedColorMergePolicy;
+                                                         Prefix, Suffix: PAnsiChar): LPcmsNAMEDCOLORLIST; StdCall;
 
 // Retrieve named color list from transform
 FUNCTION cmsGetNamedColorList(xform: cmsHTRANSFORM ): LPcmsNAMEDCOLORLIST; StdCall;
@@ -1823,6 +1837,13 @@ FUNCTION cmsNamedColorIndex(v: LPcmsNAMEDCOLORLIST; Name: PAnsiChar): cmsInt32Nu
 FUNCTION cmsNamedColorInfo(v: LPcmsNAMEDCOLORLIST; nColor : cmsUInt32Number;
                                                       Name,Prefix, Suffix : PAnsiChar;
                                                        PCS, Colorant : LPcmsUInt16NumberArray): cmsBool; StdCall; external LCMS2_SO;
+
+FUNCTION cmsNamedColorColorantCount(v: LPcmsNAMEDCOLORLIST): cmsUInt32Number; StdCall; external LCMS2_SO;
+
+FUNCTION cmsMergeNamedColorLists(ContextID: cmsContext; nLists: cmsUInt32Number;
+                                                         Lists: LPLPcmsNAMEDCOLORLIST;
+                                                         Policy: cmsNamedColorMergePolicy;
+                                                         Prefix, Suffix: PAnsiChar): LPcmsNAMEDCOLORLIST; StdCall; external LCMS2_SO;
 
 FUNCTION cmsGetNamedColorList(xform: cmsHTRANSFORM ): LPcmsNAMEDCOLORLIST; StdCall; external LCMS2_SO;
 

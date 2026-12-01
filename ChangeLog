@@ -13,6 +13,11 @@ Fixed callback type mismatch in resampled CLUT evaluation.
 Fixed a crash in PostScript CSA generation.
 Fixed memory leaks in black preserving intents and .cube loading.
 cmsChangeBuffersFormat now correctly rejects format changes on floating point transforms.
+Added cmsMergeNamedColorLists() to concatenate spot color tables with conflicting inks and
+different device channel counts. Duplicated ink names are resolved under an explicit policy
+(first wins, last wins or keep all), the merged table adopts the widest device representation
+and every entry remains readable through cmsNamedColorInfo() and cmsNamedColorIndex().
+Added cmsNamedColorColorantCount() to query the device coordinates of a named color list.
 
 -----------------------
 2.19.1 hot fix

@@ -1468,6 +1468,53 @@ CMSAPI cmsBool            CMSEXPORT cmsNamedColorInfo(const cmsNAMEDCOLORLIST* N
 // Retrieve named color list from transform
 CMSAPI cmsNAMEDCOLORLIST* CMSEXPORT cmsGetNamedColorList(cmsHTRANSFORM xform);
 
+// Number of device coordinates (colorants) stored in each entry of a named color list. This is
+// the length of the array that cmsNamedColorInfo() fills on its Colorant parameter.
+CMSAPI cmsUInt32Number    CMSEXPORT cmsNamedColorColorantCount(const cmsNAMEDCOLORLIST* v);
+
+// Policy applied to inks that appear more than once when several named color lists, i.e. spot
+// color tables, are merged with cmsMergeNamedColorLists().
+//
+// Names are compared case-insensitively on the root name only, which is exactly the criterion
+// used by cmsNamedColorIndex(). The prefix and suffix of the source lists do not take part in the
+// comparison; they are table-wide decorations, not part of the ink identity.
+typedef enum {
+
+    // The ink found first keeps its color: later definitions of the same name are ignored.
+    cmsNAMEDCOLOR_FIRST_WINS = 0,
+
+    // The ink found first is updated in place with the data of the last definition found. The
+    // entry keeps its original position, so indexes remain stable across merges.
+    cmsNAMEDCOLOR_LAST_WINS  = 1,
+
+    // Duplicated inks are kept as distinct entries, in the order they are found. Lookup through
+    // cmsNamedColorIndex() then returns the first occurrence.
+    cmsNAMEDCOLOR_KEEP_ALL   = 2
+
+} cmsNamedColorMergePolicy;
+
+// Merge nLists spot color tables into a new named color list.
+//
+// - The resulting list has as many device coordinates as the largest of the input lists. Entries
+//   coming from lists with fewer device coordinates are zero-extended, so a single buffer sized
+//   by cmsNamedColorColorantCount() can be used to read any entry back through cmsNamedColorInfo().
+// - PCS values are always copied verbatim.
+// - If Prefix (respectively Suffix) is not NULL it is used as the decoration of the merged list.
+//   If it is NULL, the decoration is inherited when all input lists share the same one; otherwise
+//   the merged list gets an empty decoration. Root names are never rewritten, so cmsNamedColorIndex()
+//   keeps matching the names as they were stored in the source tables.
+// - With cmsNAMEDCOLOR_FIRST_WINS or cmsNAMEDCOLOR_LAST_WINS the merged list holds one entry per
+//   distinct ink, ordered by first appearance. cmsNAMEDCOLOR_KEEP_ALL keeps every entry.
+//
+// Returns NULL on invalid arguments, too many colors or allocation failure. The returned list must
+// be released with cmsFreeNamedColorList().
+CMSAPI cmsNAMEDCOLORLIST* CMSEXPORT cmsMergeNamedColorLists(cmsContext ContextID,
+                                                            cmsUInt32Number nLists,
+                                                            const cmsNAMEDCOLORLIST* Lists[],
+                                                            cmsNamedColorMergePolicy Policy,
+                                                            const char* Prefix,
+                                                            const char* Suffix);
+
 // Profile sequence -----------------------------------------------------------------------------------------------------
 
 // Profile sequence descriptor. Some fields come from profile sequence descriptor tag, others
