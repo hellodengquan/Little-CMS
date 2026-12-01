@@ -724,6 +724,9 @@ void RemoveTestProfiles(void)
     remove("glablcms2.icc");
     remove("lcms2link.icc");
     remove("lcms2link2.icc");
+    remove("lcms2split_base.icc");
+    remove("lcms2split.icc");
+    remove("lcms2split_owner.icc");
     remove("brightness.icc");
 }
 
@@ -7599,6 +7602,151 @@ int CheckLinking(void)
 
 }
 
+// Sampler used to build a recognizable AToB pipeline whose first output channel
+// is the first input channel scaled by the cargo value.
+static
+int LinkingSplitSampler(register const cmsUInt16Number In[], register cmsUInt16Number Out[], register void* Cargo)
+{
+    cmsFloat64Number Scale = *(cmsFloat64Number*) Cargo;
+    cmsUInt32Number i;
+
+    for (i = 0; i < 4; i++)
+        Out[i] = (cmsUInt16Number) (In[i] * Scale);
+
+    return TRUE;
+}
+
+static
+cmsPipeline* LinkingSplitPipeline(cmsContext ContextID, cmsFloat64Number Scale)
+{
+    cmsPipeline* LUT = cmsPipelineAlloc(ContextID, 4, 4);
+    cmsStage* CLUT = cmsStageAllocCLut16bit(ContextID, 3, 4, 4, NULL);
+
+    if (LUT == NULL || CLUT == NULL) {
+        if (LUT) cmsPipelineFree(LUT);
+        if (CLUT) cmsStageFree(CLUT);
+        return NULL;
+    }
+
+    cmsStageSampleCLut16bit(CLUT, LinkingSplitSampler, &Scale, 0);
+    cmsPipelineInsertStage(LUT, cmsAT_BEGIN, _cmsStageAllocIdentityCurves(ContextID, 4));
+    cmsPipelineInsertStage(LUT, cmsAT_END, CLUT);
+    cmsPipelineInsertStage(LUT, cmsAT_END, _cmsStageAllocIdentityCurves(ContextID, 4));
+    return LUT;
+}
+
+static
+cmsFloat32Number LinkingSplitFirstOutput(cmsPipeline* LUT)
+{
+    cmsFloat32Number In[4]  = { 0.8f, 0, 0, 0 };
+    cmsFloat32Number Out[4] = { 0, 0, 0, 0 };
+
+    cmsPipelineEvalFloat(In, Out, LUT);
+    return Out[0];
+}
+
+// When two tags share a single data block, replacing only one of them must leave the
+// other aliases bound to the original block, both through rendering intents and on a
+// fresh reopen after re-serialization.
+static
+int CheckLinkingSplit(void)
+{
+    cmsHPROFILE h;
+    cmsPipeline* LUT;
+    cmsFloat32Number v0, v1, v2;
+    cmsHTRANSFORM xform;
+    cmsFloat32Number In[4]  = { 0.8f, 0, 0, 0 };
+    cmsFloat32Number Out[4] = { 0, 0, 0, 0 };
+
+    // ---- Scenario 1: AToB1 and AToB2 are both aliases of AToB0; replace only AToB1 ----
+    h = cmsCreateInkLimitingDeviceLinkTHR(DbgThread(), cmsSigCmykData, 150);
+    if (h == NULL) return 0;
+
+    LUT = LinkingSplitPipeline(DbgThread(), 1.0);
+    if (LUT == NULL || !cmsWriteTag(h, cmsSigAToB0Tag, LUT)) { if (LUT) cmsPipelineFree(LUT); return 0; }
+    cmsPipelineFree(LUT);
+
+    if (!cmsLinkTag(h, cmsSigAToB1Tag, cmsSigAToB0Tag)) return 0;
+    if (!cmsLinkTag(h, cmsSigAToB2Tag, cmsSigAToB0Tag)) return 0;
+
+    if (!cmsSaveProfileToFile(h, "lcms2split_base.icc")) return 0;
+    cmsCloseProfile(h);
+
+    h = cmsOpenProfileFromFile("lcms2split_base.icc", "r");
+    if (h == NULL) return 0;
+
+    // On load both aliases must resolve to the block owner AToB0.
+    if (cmsTagLinkedTo(h, cmsSigAToB1Tag) != cmsSigAToB0Tag) return 0;
+    if (cmsTagLinkedTo(h, cmsSigAToB2Tag) != cmsSigAToB0Tag) return 0;
+
+    LUT = LinkingSplitPipeline(DbgThread(), 0.25);
+    if (LUT == NULL || !cmsWriteTag(h, cmsSigAToB1Tag, LUT)) { if (LUT) cmsPipelineFree(LUT); return 0; }
+    cmsPipelineFree(LUT);
+
+    // The replaced tag is now independent, while the other alias stays on the owner.
+    if (cmsTagLinkedTo(h, cmsSigAToB1Tag) != (cmsTagSignature) 0) return 0;
+    if (cmsTagLinkedTo(h, cmsSigAToB2Tag) != cmsSigAToB0Tag) return 0;
+
+    if (!cmsSaveProfileToFile(h, "lcms2split.icc")) return 0;
+    cmsCloseProfile(h);
+
+    // Re-serialized profile: each intent must read its own transform.
+    h = cmsOpenProfileFromFile("lcms2split.icc", "r");
+    if (h == NULL) return 0;
+
+    if (cmsTagLinkedTo(h, cmsSigAToB2Tag) != cmsSigAToB0Tag) return 0;
+
+    v0 = LinkingSplitFirstOutput((cmsPipeline*) cmsReadTag(h, cmsSigAToB0Tag));
+    v1 = LinkingSplitFirstOutput((cmsPipeline*) cmsReadTag(h, cmsSigAToB1Tag));
+    v2 = LinkingSplitFirstOutput((cmsPipeline*) cmsReadTag(h, cmsSigAToB2Tag));
+    if (fabs(v0 - 0.8) > 1e-3 || fabs(v1 - 0.2) > 1e-3 || fabs(v2 - 0.8) > 1e-3) return 0;
+
+    // Exercise the real rendering-intent path: perceptual -> AToB0, relative -> AToB1.
+    xform = cmsCreateTransform(h, TYPE_CMYK_FLT, NULL, TYPE_CMYK_FLT,
+                               INTENT_PERCEPTUAL, cmsFLAGS_NOOPTIMIZE | cmsFLAGS_NOCACHE);
+    if (xform == NULL) return 0;
+    cmsDoTransform(xform, In, Out, 1);
+    cmsDeleteTransform(xform);
+    if (fabs(Out[0] - 0.8) > 1e-3) return 0;
+
+    xform = cmsCreateTransform(h, TYPE_CMYK_FLT, NULL, TYPE_CMYK_FLT,
+                               INTENT_RELATIVE_COLORIMETRIC, cmsFLAGS_NOOPTIMIZE | cmsFLAGS_NOCACHE);
+    if (xform == NULL) return 0;
+    cmsDoTransform(xform, In, Out, 1);
+    cmsDeleteTransform(xform);
+    if (fabs(Out[0] - 0.2) > 1e-3) return 0;
+
+    cmsCloseProfile(h);
+
+    // ---- Scenario 2: replace the block owner itself; the alias keeps the original block ----
+    h = cmsOpenProfileFromFile("lcms2split_base.icc", "r");
+    if (h == NULL) return 0;
+
+    LUT = LinkingSplitPipeline(DbgThread(), 0.1);
+    if (LUT == NULL || !cmsWriteTag(h, cmsSigAToB0Tag, LUT)) { if (LUT) cmsPipelineFree(LUT); return 0; }
+    cmsPipelineFree(LUT);
+
+    if (!cmsSaveProfileToFile(h, "lcms2split_owner.icc")) return 0;
+    cmsCloseProfile(h);
+
+    h = cmsOpenProfileFromFile("lcms2split_owner.icc", "r");
+    if (h == NULL) return 0;
+
+    v0 = LinkingSplitFirstOutput((cmsPipeline*) cmsReadTag(h, cmsSigAToB0Tag));
+    v1 = LinkingSplitFirstOutput((cmsPipeline*) cmsReadTag(h, cmsSigAToB1Tag));
+    v2 = LinkingSplitFirstOutput((cmsPipeline*) cmsReadTag(h, cmsSigAToB2Tag));
+    // Owner carries the new 0.1-scaled data; both former aliases retain the original block.
+    if (fabs(v0 - 0.08) > 1e-3 || fabs(v1 - 0.8) > 1e-3 || fabs(v2 - 0.8) > 1e-3) return 0;
+
+    cmsCloseProfile(h);
+
+    remove("lcms2split_base.icc");
+    remove("lcms2split.icc");
+    remove("lcms2split_owner.icc");
+
+    return 1;
+}
+
 //  TestMPE
 //
 //  Created by Paul Miller on 30/08/2016.
@@ -9974,6 +10122,7 @@ int main(int argc, char* argv[])
     Check("Segment maxima GBD", CheckGBD);
     Check("MD5 digest", CheckMD5);
     Check("Linking", CheckLinking);
+    Check("Independent replacement of linked tags", CheckLinkingSplit);
     Check("floating point tags on XYZ", CheckFloatXYZ);
     Check("RGB->Lab->RGB with alpha on FLT", ChecksRGB2LabFLT);
     Check("Parametric curve on Rec709", CheckParametricRec709);

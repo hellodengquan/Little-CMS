@@ -782,6 +782,30 @@ cmsBool _cmsNewTag(_cmsICCPROFILE* Icc, cmsTagSignature sig, int* NewPos)
 }
 
 
+// Re-point every tag linked to the entry being replaced.
+//
+// When a tag that shares its data block with other tags is independently replaced, the
+// remaining aliases must keep resolving to the original block instead of following the
+// replacement. If the replaced tag was itself an alias, its own link target is the block
+// owner and becomes the new target for the in-flight links; otherwise there is no surviving
+// shared block to reference, so the links are dropped (the tags become independent).
+static
+void RewireLinksAfterReplace(_cmsICCPROFILE* Icc, int ReplacedPos, cmsTagSignature OwnerSig)
+{
+    cmsUInt32Number i;
+    cmsTagSignature ReplacedSig = Icc->TagNames[ReplacedPos];
+
+    for (i = 0; i < Icc->TagCount; i++) {
+
+        if (Icc->TagNames[i] == (cmsTagSignature) 0) continue;
+        if ((int) i == ReplacedPos) continue;
+
+        if (Icc->TagLinked[i] == ReplacedSig)
+            Icc->TagLinked[i] = OwnerSig;       // OwnerSig == 0 drops the link
+    }
+}
+
+
 // Check existence
 cmsBool CMSEXPORT cmsIsTag(cmsHPROFILE hProfile, cmsTagSignature sig)
 {
@@ -1012,17 +1036,20 @@ cmsBool _cmsReadHeader(_cmsICCPROFILE* Icc)
         Icc -> TagOffsets[Icc ->TagCount] = Tag.offset;
         Icc -> TagSizes[Icc ->TagCount]   = Tag.size;
 
-       // Search for links
+       // Search for links. The first tag pointing to the shared block is the block owner,
+       // so every later alias must keep pointing to that same owner. Stop on the first match
+       // instead of letting a later alias overwrite the link target.
         for (j=0; j < Icc ->TagCount; j++) {
-           
+
             if ((Icc ->TagOffsets[j] == Tag.offset) &&
                 (Icc ->TagSizes[j]   == Tag.size)) {
 
-                // Check types. 
+                // Check types.
                 if (CompatibleTypes(_cmsGetTagDescriptor(Icc->ContextID, Icc->TagNames[j]),
                                     _cmsGetTagDescriptor(Icc->ContextID, Tag.sig))) {
 
                     Icc->TagLinked[Icc->TagCount] = Icc->TagNames[j];
+                    break;
                 }
             }
 
@@ -2007,6 +2034,8 @@ cmsBool CMSEXPORT cmsWriteTag(cmsHPROFILE hProfile, cmsTagSignature sig, const v
     cmsTagDescriptor* TagDescriptor = NULL;
     cmsTagTypeSignature Type;
     int i;
+    int ExistingPos;
+    cmsTagSignature OwnerSig;
     cmsFloat64Number Version;
     char TypeString[5], SigString[5];
 
@@ -2029,14 +2058,24 @@ cmsBool CMSEXPORT cmsWriteTag(cmsHPROFILE hProfile, cmsTagSignature sig, const v
         goto Error;
     }
 
+    // If the tag already exists and is an alias, its link target is the owner of the
+    // shared block. Capture it before the entry is replaced so any other alias pointing
+    // here can be re-pointed to the surviving block instead of following the replacement.
+    ExistingPos = _cmsSearchTag(Icc, sig, FALSE);
+    OwnerSig = (ExistingPos >= 0) ? Icc->TagLinked[ExistingPos] : (cmsTagSignature) 0;
+
     if (!_cmsNewTag(Icc, sig, &i)) goto Error;
+
+    // Preserve the other aliases of the shared block when only this tag is replaced.
+    if (ExistingPos >= 0)
+        RewireLinksAfterReplace(Icc, i, OwnerSig);
 
     // This cannot be RAW
     if (Icc->TagSaveAsRaw[i]) {
         cmsSignalError(Icc->ContextID, cmsERROR_ALREADY_DEFINED, "Tag  '%x' was already saved as RAW", sig);
         goto Error;
     }
-    
+
     // This is not a link
     Icc ->TagLinked[i] = (cmsTagSignature) 0;
 
@@ -2251,13 +2290,22 @@ cmsBool CMSEXPORT cmsWriteRawTag(cmsHPROFILE hProfile, cmsTagSignature sig, cons
 {
     _cmsICCPROFILE* Icc = (_cmsICCPROFILE*) hProfile;
     int i;
+    int ExistingPos;
+    cmsTagSignature OwnerSig;
 
     if (!_cmsLockMutex(Icc->ContextID, Icc ->UsrMutex)) return 0;
+
+    ExistingPos = _cmsSearchTag(Icc, sig, FALSE);
+    OwnerSig = (ExistingPos >= 0) ? Icc->TagLinked[ExistingPos] : (cmsTagSignature) 0;
 
     if (!_cmsNewTag(Icc, sig, &i)) {
         _cmsUnlockMutex(Icc->ContextID, Icc ->UsrMutex);
          return FALSE;
     }
+
+    // Preserve the other aliases of the shared block when only this tag is replaced.
+    if (ExistingPos >= 0)
+        RewireLinksAfterReplace(Icc, i, OwnerSig);
 
     // Mark the tag as being written as RAW
     Icc ->TagSaveAsRaw[i]    = TRUE;
@@ -2283,13 +2331,23 @@ cmsBool CMSEXPORT cmsLinkTag(cmsHPROFILE hProfile, cmsTagSignature sig, cmsTagSi
 {
     _cmsICCPROFILE* Icc = (_cmsICCPROFILE*) hProfile;
     int i;
+    int ExistingPos;
+    cmsTagSignature OwnerSig;
 
      if (!_cmsLockMutex(Icc->ContextID, Icc ->UsrMutex)) return FALSE;
+
+    ExistingPos = _cmsSearchTag(Icc, sig, FALSE);
+    OwnerSig = (ExistingPos >= 0) ? Icc->TagLinked[ExistingPos] : (cmsTagSignature) 0;
 
     if (!_cmsNewTag(Icc, sig, &i)) {
         _cmsUnlockMutex(Icc->ContextID, Icc ->UsrMutex);
         return FALSE;
     }
+
+    // If this entry was previously an alias, other tags may still be linked to it.
+    // Re-point them to the owner of its former block before the new link is installed.
+    if (ExistingPos >= 0)
+        RewireLinksAfterReplace(Icc, i, OwnerSig);
 
     // Keep necessary information
     Icc ->TagSaveAsRaw[i] = FALSE;
