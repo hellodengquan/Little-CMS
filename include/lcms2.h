@@ -1368,6 +1368,9 @@ CMSAPI cmsMLU*           CMSEXPORT cmsMLUalloc(cmsContext ContextID, cmsUInt32Nu
 CMSAPI void              CMSEXPORT cmsMLUfree(cmsMLU* mlu);
 CMSAPI cmsMLU*           CMSEXPORT cmsMLUdup(const cmsMLU* mlu);
 
+// Fills an entry for a given language/country pair. If the pair already exists, the text is
+// replaced in place without disturbing any other entries; shared string offsets of previously
+// read mluc tags are preserved.
 CMSAPI cmsBool           CMSEXPORT cmsMLUsetASCII(cmsMLU* mlu,
                                                   const char LanguageCode[3], const char CountryCode[3],
                                                   const char* ASCIIString);

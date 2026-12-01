@@ -3739,6 +3739,243 @@ cmsInt32Number CheckMLU_UTF8(void)
 
 
 
+// Helpers to build a big-endian raw mluc blob regardless of host endianness
+static
+void putBE16(cmsUInt8Number* p, cmsUInt16Number v)
+{
+    p[0] = (cmsUInt8Number)(v >> 8);
+    p[1] = (cmsUInt8Number) v;
+}
+
+static
+void putBE32(cmsUInt8Number* p, cmsUInt32Number v)
+{
+    p[0] = (cmsUInt8Number)(v >> 24);
+    p[1] = (cmsUInt8Number)(v >> 16);
+    p[2] = (cmsUInt8Number)(v >> 8);
+    p[3] = (cmsUInt8Number) v;
+}
+
+// Pack an ICC language/country code, two ASCII chars in a single big-endian 16 bit value
+static
+void putLangCountry(cmsUInt8Number* p, char a, char b)
+{
+    putBE16(p, (cmsUInt16Number)(((cmsUInt8Number) a << 8) | (cmsUInt8Number) b));
+}
+
+static
+cmsUInt32Number getBE32(const cmsUInt8Number* p)
+{
+    return ((cmsUInt32Number)p[0] << 24) | ((cmsUInt32Number)p[1] << 16) |
+           ((cmsUInt32Number)p[2] << 8)  |  (cmsUInt32Number)p[3];
+}
+
+// Build a mluc tag in which the first two languages reuse exactly the same string offset.
+// All text is restricted to the BMP so the test is valid on both 2 and 4 byte wchar_t.
+// String offsets follow the LittleCMS convention (8 bytes past the standard pool start),
+// which is what Type_MLU_Read validates and what Type_MLU_Write produces.
+static
+cmsUInt32Number BuildSharedOffsetMLUC(cmsUInt8Number* blob)
+{
+    enum { Count = 3, RecLen = 12 };
+    const cmsUInt32Number HeaderSize = 8 + Count * RecLen;  // type signature + reserved + records
+
+    // "AAA" (shared), "CCC"  -- every run is UTF-16BE, even sized
+    static const cmsUInt16Number shared[3] = { 'A', 'A', 'A' };
+    static const cmsUInt16Number third[3]  = { 'C', 'C', 'C' };
+
+    const cmsUInt32Number offShared = HeaderSize + 8;
+    const cmsUInt32Number offThird  = HeaderSize + 8 + (cmsUInt32Number) sizeof(shared);
+    cmsUInt32Number pos, i;
+
+    putBE32(blob,      cmsSigMultiLocalizedUnicodeType);
+    putBE32(blob + 4,  0);                 // reserved
+    putBE32(blob + 8,  Count);
+    putBE32(blob + 12, RecLen);
+
+    // Record 0: en/US -> shared string
+    pos = 16;
+    putLangCountry(blob + pos, 'e', 'n'); putLangCountry(blob + pos + 2, 'U', 'S');
+    putBE32(blob + pos + 4,  sizeof(shared));
+    putBE32(blob + pos + 8,  offShared);
+
+    // Record 1: es/ES -> same offset, same length (reused offset)
+    pos += RecLen;
+    putLangCountry(blob + pos, 'e', 's'); putLangCountry(blob + pos + 2, 'E', 'S');
+    putBE32(blob + pos + 4,  sizeof(shared));
+    putBE32(blob + pos + 8,  offShared);
+
+    // Record 2: fr/FR -> its own string
+    pos += RecLen;
+    putLangCountry(blob + pos, 'f', 'r'); putLangCountry(blob + pos + 2, 'F', 'R');
+    putBE32(blob + pos + 4,  sizeof(third));
+    putBE32(blob + pos + 8,  offThird);
+
+    // String pool: begins 8 bytes after the record array (count + record length fields)
+    pos = HeaderSize + 8;
+    for (i = 0; i < sizeof(shared) / sizeof(shared[0]); i++) {
+        putBE16(blob + pos, shared[i]);
+        pos += 2;
+    }
+    for (i = 0; i < sizeof(third) / sizeof(third[0]); i++) {
+        putBE16(blob + pos, third[i]);
+        pos += 2;
+    }
+
+    return pos;
+}
+
+// Editing a mluc tag whose languages reuse the same string offset must produce a stable,
+// self-contained result: untouched languages keep their text and UTF-16 boundaries, the
+// edited language gets the new text, and the rewritten tag can be independently re-read.
+static
+cmsInt32Number CheckMLUSharedOffsets(void)
+{
+    cmsUInt8Number blob[256], profile[4096], rawTag[256];
+    cmsUInt32Number blobSize, rawSize, needed, poolStart;
+    cmsHPROFILE hWrite, h, h2;
+    cmsMLU* mlu;
+    char Buffer[256];
+    cmsInt32Number rc = 1;
+    cmsUInt32Number i;
+
+    blobSize = BuildSharedOffsetMLUC(blob);
+
+    // A raw tag cannot be read back as cooked on the write handle, so serialize it into a
+    // memory profile and reopen the profile: this is exactly what editing an on-disk file does.
+    hWrite = cmsCreateProfilePlaceholder(DbgThread());
+    if (hWrite == NULL) return 0;
+    cmsSetProfileVersion(hWrite, 4.3);
+
+    if (!cmsWriteRawTag(hWrite, cmsSigProfileDescriptionTag, blob, blobSize)) {
+        rc = 0; Fail("Unable to write raw mluc tag"); goto DoneWrite;
+    }
+
+    needed = 0;
+    if (!cmsSaveProfileToMem(hWrite, NULL, &needed) || needed == 0 || needed > sizeof(profile)) {
+        rc = 0; Fail("Unable to size source profile"); goto DoneWrite;
+    }
+    if (!cmsSaveProfileToMem(hWrite, profile, &needed)) {
+        rc = 0; Fail("Unable to save source profile"); goto DoneWrite;
+    }
+    cmsCloseProfile(hWrite);
+    hWrite = NULL;
+
+    h = cmsOpenProfileFromMemTHR(DbgThread(), profile, needed);
+    if (h == NULL) { rc = 0; Fail("Unable to reopen source profile"); goto Done; }
+
+    mlu = (cmsMLU*) cmsReadTag(h, cmsSigProfileDescriptionTag);
+    if (mlu == NULL) { rc = 0; Fail("Unable to read mluc tag"); goto DoneProfile; }
+
+    // Sanity: the reused offset must really be shared between en/US and es/ES
+    if (mlu ->UsedEntries != 3) { rc = 0; Fail("Unexpected entry count"); goto DoneProfile; }
+    if (mlu ->Entries[0].StrW != mlu ->Entries[1].StrW) {
+        rc = 0; Fail("Expected reused offset on read"); goto DoneProfile;
+    }
+
+    // Pre-edit contents
+    cmsMLUgetASCII(mlu, "en", "US", Buffer, sizeof(Buffer));
+    if (strcmp(Buffer, "AAA") != 0) { rc = 0; Fail("Unexpected en text '%s'", Buffer); goto DoneProfile; }
+    cmsMLUgetASCII(mlu, "es", "ES", Buffer, sizeof(Buffer));
+    if (strcmp(Buffer, "AAA") != 0) { rc = 0; Fail("Unexpected es text '%s'", Buffer); goto DoneProfile; }
+    cmsMLUgetASCII(mlu, "fr", "FR", Buffer, sizeof(Buffer));
+    if (strcmp(Buffer, "CCC") != 0) { rc = 0; Fail("Unexpected fr text '%s'", Buffer); goto DoneProfile; }
+
+    // Edit only one of the languages sharing the offset. Use a shorter string on purpose.
+    if (!cmsMLUsetWide(mlu, "es", "ES", L"B")) {
+        rc = 0; Fail("Replacing an existing language failed"); goto DoneProfile;
+    }
+
+    // The untouched language must keep its text even though it shared the old offset
+    cmsMLUgetASCII(mlu, "en", "US", Buffer, sizeof(Buffer));
+    if (strcmp(Buffer, "AAA") != 0) {
+        rc = 0; Fail("Unedited language corrupted: '%s'", Buffer); goto DoneProfile;
+    }
+    cmsMLUgetASCII(mlu, "es", "ES", Buffer, sizeof(Buffer));
+    if (strcmp(Buffer, "B") != 0) {
+        rc = 0; Fail("Edited language wrong: '%s'", Buffer); goto DoneProfile;
+    }
+    cmsMLUgetASCII(mlu, "fr", "FR", Buffer, sizeof(Buffer));
+    if (strcmp(Buffer, "CCC") != 0) {
+        rc = 0; Fail("Third language corrupted: '%s'", Buffer); goto DoneProfile;
+    }
+
+    // Entry count must remain stable, only the edited entry is redirected
+    if (mlu ->UsedEntries != 3) { rc = 0; Fail("Entry count changed after edit"); goto DoneProfile; }
+    if (mlu ->Entries[0].StrW == mlu ->Entries[1].StrW) {
+        rc = 0; Fail("Edited entry still shares the old offset"); goto DoneProfile;
+    }
+
+    // Serialize the edited profile to memory. The cooked mlu pointer belongs to this handle,
+    // which cmsSaveProfileToMem writes back through the normal mluc writer.
+    needed = 0;
+    if (!cmsSaveProfileToMem(h, NULL, &needed) || needed == 0 || needed > sizeof(profile)) {
+        rc = 0; Fail("Edited profile size query failed"); goto DoneProfile;
+    }
+    if (!cmsSaveProfileToMem(h, profile, &needed)) {
+        rc = 0; Fail("Save edited profile to memory failed"); goto DoneProfile;
+    }
+    cmsCloseProfile(h);
+    h = NULL;
+
+    // Independently re-read the rewritten profile
+    h2 = cmsOpenProfileFromMemTHR(DbgThread(), profile, needed);
+    if (h2 == NULL) { rc = 0; Fail("Unable to reopen edited profile"); goto Done; }
+
+    mlu = (cmsMLU*) cmsReadTag(h2, cmsSigProfileDescriptionTag);
+    if (mlu == NULL) { rc = 0; Fail("Tag missing after reopen"); goto DoneReopen; }
+
+    if (mlu ->UsedEntries != 3) { rc = 0; Fail("Entry count lost on reopen"); goto DoneReopen; }
+
+    cmsMLUgetASCII(mlu, "en", "US", Buffer, sizeof(Buffer));
+    if (strcmp(Buffer, "AAA") != 0) { rc = 0; Fail("en text lost on reopen: '%s'", Buffer); goto DoneReopen; }
+    cmsMLUgetASCII(mlu, "es", "ES", Buffer, sizeof(Buffer));
+    if (strcmp(Buffer, "B") != 0)   { rc = 0; Fail("es edit lost on reopen: '%s'", Buffer); goto DoneReopen; }
+    cmsMLUgetASCII(mlu, "fr", "FR", Buffer, sizeof(Buffer));
+    if (strcmp(Buffer, "CCC") != 0) { rc = 0; Fail("fr text lost on reopen: '%s'", Buffer); goto DoneReopen; }
+
+    // Every written offset/length must stay on a UTF-16 (even byte) boundary and inside the tag
+    rawSize = cmsReadRawTag(h2, cmsSigProfileDescriptionTag, NULL, 0);
+    if (rawSize == 0 || rawSize > sizeof(rawTag)) { rc = 0; Fail("Bad raw tag size"); goto DoneReopen; }
+    if (cmsReadRawTag(h2, cmsSigProfileDescriptionTag, rawTag, rawSize) != rawSize) {
+        rc = 0; Fail("Unable to read raw tag back"); goto DoneReopen;
+    }
+
+    if (getBE32(rawTag + 8) != 3 || getBE32(rawTag + 12) != 12) {
+        rc = 0; Fail("Bad mluc header after edit"); goto DoneReopen;
+    }
+
+    // Lowest valid offset: base (8) + count/reclen fields (8) + three 12-byte records
+    poolStart = 8 + 8 + 3 * 12;
+    for (i = 0; i < 3; i++) {
+
+        cmsUInt32Number recPos = 16 + i * 12;
+        cmsUInt32Number len    = getBE32(rawTag + recPos + 4);
+        cmsUInt32Number off    = getBE32(rawTag + recPos + 8);
+
+        if ((len & 1) != 0 || (off & 1) != 0) {
+            rc = 0; Fail("UTF-16 even boundary broken on record %u", i); goto DoneReopen;
+        }
+        if (off < poolStart || (off + len) > rawSize) {
+            rc = 0; Fail("Record %u points outside the tag", i); goto DoneReopen;
+        }
+    }
+
+DoneReopen:
+    cmsCloseProfile(h2);
+    goto Done;
+
+DoneProfile:
+    cmsCloseProfile(h);
+    goto Done;
+
+DoneWrite:
+    if (hWrite != NULL) cmsCloseProfile(hWrite);
+Done:
+    return rc;
+}
+
+
 // A lightweight test of named color structures.
 static
 cmsInt32Number CheckNamedColorList(void)
@@ -9914,6 +10151,7 @@ int main(int argc, char* argv[])
     // MLU
     Check("Multilocalized Unicode", CheckMLU);
     Check("Multilocalized Unicode (II)", CheckMLU_UTF8);
+    Check("Multilocalized Unicode shared offsets", CheckMLUSharedOffsets);
 
     // Named color
     Check("Named color lists", CheckNamedColorList);

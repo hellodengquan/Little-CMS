@@ -142,26 +142,31 @@ int SearchMLUEntry(cmsMLU* mlu, cmsUInt16Number LanguageCode, cmsUInt16Number Co
 }
 
 // Add a block of characters to the intended MLU. Language and country are specified.
-// Only one entry for Language/country pair is allowed.
+// Only one entry for Language/country pair is allowed. If such an entry already exists,
+// the new block is appended at the end of the memory pool and only that entry is redirected
+// to the new location. This keeps all previously stored bytes untouched, so other entries
+// sharing the old offset (which is legal on mluc tags) remain valid. Pool offsets are always
+// expressed in bytes and sized as multiples of sizeof(wchar_t), preserving UTF-16 even
+// boundaries on write.
 static
 cmsBool AddMLUBlock(cmsMLU* mlu, cmsUInt32Number size, const wchar_t *Block,
                      cmsUInt16Number LanguageCode, cmsUInt16Number CountryCode)
 {
     cmsUInt32Number Offset;
     cmsUInt8Number* Ptr;
+    int idx;
 
     // Sanity check
     if (mlu == NULL) return FALSE;
 
-    // Is there any room available?
-    if (mlu ->UsedEntries >= mlu ->AllocatedEntries) {
+    // Is there any room available for a new entry? (replacement reuses the existing one)
+    idx = SearchMLUEntry(mlu, LanguageCode, CountryCode);
+    if (idx < 0 && mlu ->UsedEntries >= mlu ->AllocatedEntries) {
         if (!GrowMLUtable(mlu)) return FALSE;
     }
 
-    // Only one ASCII string
-    if (SearchMLUEntry(mlu, LanguageCode, CountryCode) >= 0) return FALSE;  // Only one  is allowed!
-
-    // Check for size
+    // Check for size. The block is always appended, even when replacing an entry, so
+    // existing data and any offset aliases pointing into it are never overwritten.
     while ((mlu ->PoolSize - mlu ->PoolUsed) < size) {
 
             if (!GrowMLUpool(mlu)) return FALSE;
@@ -172,15 +177,25 @@ cmsBool AddMLUBlock(cmsMLU* mlu, cmsUInt32Number size, const wchar_t *Block,
     Ptr = (cmsUInt8Number*) mlu ->MemPool;
     if (Ptr == NULL) return FALSE;
 
-    // Set the entry
+    // Set the block
     memmove(Ptr + Offset, Block, size);
     mlu ->PoolUsed += size;
 
-    mlu ->Entries[mlu ->UsedEntries].StrW     = Offset;
-    mlu ->Entries[mlu ->UsedEntries].Len      = size;
-    mlu ->Entries[mlu ->UsedEntries].Country  = CountryCode;
-    mlu ->Entries[mlu ->UsedEntries].Language = LanguageCode;
-    mlu ->UsedEntries++;
+    if (idx >= 0) {
+
+        // Replace the existing entry by redirecting it to the newly appended block.
+        mlu ->Entries[idx].StrW = Offset;
+        mlu ->Entries[idx].Len  = size;
+    }
+    else {
+
+        // Add a brand new entry
+        mlu ->Entries[mlu ->UsedEntries].StrW     = Offset;
+        mlu ->Entries[mlu ->UsedEntries].Len      = size;
+        mlu ->Entries[mlu ->UsedEntries].Country  = CountryCode;
+        mlu ->Entries[mlu ->UsedEntries].Language = LanguageCode;
+        mlu ->UsedEntries++;
+    }
 
     return TRUE;
 }
@@ -339,8 +354,10 @@ cmsUInt32Number encodeUTF8(char* out, const wchar_t* in, cmsUInt32Number max_wch
     return size;
 }
 
-// Add an ASCII entry. Do not add any \0 termination (ICC1v43_2010-12.pdf page 61)
-// In the case the user explicitly sets an empty string, we force a \0
+// Add or replace an ASCII entry. Do not add any \0 termination (ICC1v43_2010-12.pdf page 61)
+// In the case the user explicitly sets an empty string, we force a \0.
+// If an entry for the same language/country already exists, its text is replaced while all
+// other entries are left untouched.
 cmsBool CMSEXPORT cmsMLUsetASCII(cmsMLU* mlu, const char LanguageCode[3], const char CountryCode[3], const char* ASCIIString)
 {
     cmsUInt32Number i, len = (cmsUInt32Number)strlen(ASCIIString);
@@ -371,8 +388,10 @@ cmsBool CMSEXPORT cmsMLUsetASCII(cmsMLU* mlu, const char LanguageCode[3], const 
 
 }
 
-// Add an UTF8 entry. Do not add any \0 termination (ICC1v43_2010-12.pdf page 61)
-// In the case the user explicitly sets an empty string, we force a \0
+// Add or replace an UTF8 entry. Do not add any \0 termination (ICC1v43_2010-12.pdf page 61)
+// In the case the user explicitly sets an empty string, we force a \0.
+// If an entry for the same language/country already exists, its text is replaced while all
+// other entries are left untouched.
 cmsBool CMSEXPORT cmsMLUsetUTF8(cmsMLU* mlu, const char LanguageCode[3], const char CountryCode[3], const char* UTF8String)
 {
     cmsUInt32Number UTF8len;
@@ -417,7 +436,9 @@ cmsUInt32Number mywcslen(const wchar_t *s)
     return (cmsUInt32Number)(p - s);
 }
 
-// Add a wide entry. Do not add any \0 terminator (ICC1v43_2010-12.pdf page 61)
+// Add or replace a wide entry. Do not add any \0 terminator (ICC1v43_2010-12.pdf page 61)
+// If an entry for the same language/country already exists, its text is replaced while all
+// other entries are left untouched.
 cmsBool  CMSEXPORT cmsMLUsetWide(cmsMLU* mlu, const char Language[3], const char Country[3], const wchar_t* WideString)
 {
     cmsUInt16Number Lang  = strTo16(Language);
